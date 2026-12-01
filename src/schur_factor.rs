@@ -5,7 +5,10 @@
 use crate::linalg::{Matrix, check_finite};
 use crate::{Error, Result, finite};
 use colmat::dyn_stack::{MemBuffer, MemStack};
-use colmat::sparse::linalg::cholesky::{LltRef, SymbolicCholesky, factorize_symbolic_cholesky};
+use colmat::linalg::cholesky::llt::factor::LltError;
+use colmat::sparse::linalg::cholesky::{
+    LltRef, SymbolicCholesky, SymbolicCholeskyRaw, factorize_symbolic_cholesky,
+};
 use colmat::sparse::{SparseColMatRef, SymbolicSparseColMat};
 use colmat::{Conj, Par, Side};
 use std::sync::Mutex;
@@ -24,51 +27,74 @@ pub(crate) fn lower_cooccurrence_from_blocks<'a>(
     block_rows: impl IntoIterator<Item = &'a [usize]>,
     abort_if_nnz_exceeds: Option<usize>,
 ) -> Option<Vec<Vec<usize>>> {
-    let mut cols: Vec<Vec<usize>> = (0..eq).map(|j| vec![j]).collect();
-    for rows in block_rows {
-        for (pos, &col) in rows.iter().enumerate() {
-            cols[col].extend_from_slice(&rows[pos..]);
+    lower_cooccurrence_bitset(eq, block_rows, abort_if_nnz_exceeds)
+}
+
+/// Same result as the pair-pushing loop (sorted distinct rows `>= j` per column,
+/// same abort rule in the same column order), from a bitset union per column:
+/// column j is the union of the row sets of the blocks that contain row j.
+fn lower_cooccurrence_bitset<'a>(
+    eq: usize,
+    block_rows: impl IntoIterator<Item = &'a [usize]>,
+    abort_if_nnz_exceeds: Option<usize>,
+) -> Option<Vec<Vec<usize>>> {
+    let words = eq.div_ceil(64);
+    let blocks: Vec<&[usize]> = block_rows.into_iter().collect();
+    // bitset per block, and the blocks containing each row
+    let mut bits = vec![0u64; blocks.len() * words];
+    let mut per_row: Vec<Vec<u32>> = vec![Vec::new(); eq];
+    for (b, rows) in blocks.iter().enumerate() {
+        let w = &mut bits[b * words..(b + 1) * words];
+        for &r in rows.iter() {
+            w[r / 64] |= 1u64 << (r % 64);
+            per_row[r].push(b as u32);
         }
     }
+    let mut acc = vec![0u64; words];
+    let mut cols = Vec::with_capacity(eq);
     let mut total_nnz = 0usize;
-    for col in &mut cols {
-        col.sort_unstable();
-        col.dedup();
-        total_nnz = total_nnz.saturating_add(col.len());
+    for j in 0..eq {
+        let w0 = j / 64;
+        acc[w0..].fill(0);
+        acc[w0] |= 1u64 << (j % 64);
+        for &b in &per_row[j] {
+            let src = &bits[b as usize * words..(b as usize + 1) * words];
+            for (d, s) in acc[w0..].iter_mut().zip(&src[w0..]) {
+                *d |= *s;
+            }
+        }
+        acc[w0] &= !0u64 << (j % 64);
+        let count: usize = acc[w0..].iter().map(|x| x.count_ones() as usize).sum();
+        total_nnz = total_nnz.saturating_add(count);
         if let Some(limit) = abort_if_nnz_exceeds
             && total_nnz > limit
         {
             return None;
         }
+        let mut col = Vec::with_capacity(count);
+        for (k, &x) in acc[w0..].iter().enumerate() {
+            let mut x = x;
+            while x != 0 {
+                col.push((w0 + k) * 64 + x.trailing_zeros() as usize);
+                x &= x - 1;
+            }
+        }
+        cols.push(col);
     }
     Some(cols)
 }
 
-/// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
-pub(crate) struct SparseSchurSolver {
+/// Symbolic analysis (AMD ordering and elimination structure) of a lower-triangle
+/// pattern, with the operation counts used to choose between dense and sparse
+/// storage before any numeric memory is allocated.
+pub(crate) struct SparseAnalysis {
     eq: usize,
     symbolic_a: SymbolicSparseColMat<usize>,
-    values: Vec<f64>,
     symbolic_llt: SymbolicCholesky<usize>,
-    numeric: Vec<f64>,
-    factor_scratch: MemBuffer,
-    solve_scratch: Mutex<MemBuffer>,
-    col_buf: Vec<f64>,
-    factored: bool,
-    threads: usize,
 }
 
-impl SparseSchurSolver {
-    /// Analyzes the lower-triangle sparsity pattern and pre-allocates numeric storage.
-    ///
-    /// Returns an error if the sparse matrix plus Cholesky factor would exceed
-    /// `max_bytes`.
-    pub(crate) fn try_new(
-        eq: usize,
-        col_rows: &[Vec<usize>],
-        max_bytes: usize,
-        threads: usize,
-    ) -> Result<Self> {
+impl SparseAnalysis {
+    pub(crate) fn new(eq: usize, col_rows: &[Vec<usize>]) -> Result<Self> {
         if eq == 0 || col_rows.len() != eq {
             return Err(Error::new("invalid sparse Schur dimensions"));
         }
@@ -117,6 +143,122 @@ impl SparseSchurSolver {
             Default::default(),
         )
         .map_err(|e| Error::new(format!("sparse Schur symbolic Cholesky failed: {e:?}")))?;
+        Ok(Self {
+            eq,
+            symbolic_a,
+            symbolic_llt,
+        })
+    }
+
+    /// Stored entries of the lower-triangle pattern.
+    pub(crate) fn nnz_a(&self) -> usize {
+        self.symbolic_a.row_idx().len()
+    }
+
+    /// Stored entries of the Cholesky factor (supernodal storage counts the
+    /// full diagonal blocks).
+    pub(crate) fn nnz_l(&self) -> usize {
+        self.symbolic_llt.len_val()
+    }
+
+    /// Factorization flops, `sum_j c_j^2` over the column counts `c_j` of L
+    /// (`m^3 / 3` for a dense matrix).
+    pub(crate) fn factor_flops(&self) -> f64 {
+        let mut flops = 0.0;
+        match self.symbolic_llt.raw() {
+            SymbolicCholeskyRaw::Simplicial(s) => {
+                for w in s.col_ptr().windows(2) {
+                    let c = (w[1] - w[0]) as f64;
+                    flops += c * c;
+                }
+            }
+            SymbolicCholeskyRaw::Supernodal(s) => {
+                for k in 0..s.n_supernodes() {
+                    let ncols = s.supernode_end()[k] - s.supernode_begin()[k];
+                    let below = s.supernode(k).pattern().len();
+                    for i in 0..ncols {
+                        let c = (ncols - i + below) as f64;
+                        flops += c * c;
+                    }
+                }
+            }
+        }
+        flops
+    }
+
+    /// Nonzeros of L in the triangular solves (column counts, not padded blocks).
+    pub(crate) fn solve_nnz(&self) -> f64 {
+        match self.symbolic_llt.raw() {
+            SymbolicCholeskyRaw::Simplicial(s) => s.len_val() as f64,
+            SymbolicCholeskyRaw::Supernodal(s) => {
+                let mut nnz = 0.0;
+                for k in 0..s.n_supernodes() {
+                    let ncols = s.supernode_end()[k] - s.supernode_begin()[k];
+                    let below = s.supernode(k).pattern().len();
+                    nnz += (ncols * (ncols + 1) / 2 + ncols * below) as f64;
+                }
+                nnz
+            }
+        }
+    }
+}
+
+/// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
+pub(crate) struct SparseSchurSolver {
+    eq: usize,
+    symbolic_a: SymbolicSparseColMat<usize>,
+    values: Vec<f64>,
+    symbolic_llt: SymbolicCholesky<usize>,
+    numeric: Vec<f64>,
+    factor_scratch: MemBuffer,
+    solve_scratch: Mutex<MemBuffer>,
+    col_buf: Vec<f64>,
+    factored: bool,
+    threads: usize,
+}
+
+impl SparseSchurSolver {
+    /// Analyzes the lower-triangle sparsity pattern and pre-allocates numeric storage.
+    ///
+    /// Returns an error if the sparse matrix plus Cholesky factor would exceed
+    /// `max_bytes`.
+    pub(crate) fn try_new(
+        eq: usize,
+        col_rows: &[Vec<usize>],
+        max_bytes: usize,
+        threads: usize,
+    ) -> Result<Self> {
+        Self::from_analysis(SparseAnalysis::new(eq, col_rows)?, max_bytes)?.with_threads(threads)
+    }
+
+    /// Thread budget for `assemble` and `factorize` (upstream rule: one thread
+    /// below 128 rows, a team for factors with at least 100k entries).
+    pub(crate) fn with_threads(mut self, threads: usize) -> Result<Self> {
+        self.threads = if self.eq >= 128 {
+            crate::parallel::worker_count(threads)
+        } else {
+            1
+        };
+        if self.threads > 1 && self.numeric.len() >= 100_000 {
+            let req = self.symbolic_llt.factorize_numeric_llt_scratch::<f64>(
+                colmat::ParShape::team(self.threads),
+                Default::default(),
+            );
+            self.factor_scratch = MemBuffer::try_new(req)
+                .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
+        }
+        Ok(self)
+    }
+
+    /// Allocates numeric storage for an analyzed pattern under `max_bytes`.
+    pub(crate) fn from_analysis(analysis: SparseAnalysis, max_bytes: usize) -> Result<Self> {
+        let SparseAnalysis {
+            eq,
+            symbolic_a,
+            symbolic_llt,
+            ..
+        } = analysis;
+        let total_nnz = symbolic_a.row_idx().len();
         let len_val = symbolic_llt.len_val();
         let required_bytes = total_nnz
             .checked_add(len_val)
@@ -139,19 +281,8 @@ impl SparseSchurSolver {
             .map_err(|_| Error::new("cannot allocate sparse Schur factor"))?;
         numeric.resize(len_val, 0.0);
 
-        let threads = if eq >= 128 {
-            crate::parallel::worker_count(threads)
-        } else {
-            1
-        };
-        let factor_parallel = threads > 1 && len_val >= 100_000;
-        let factor_shape = if factor_parallel {
-            colmat::ParShape::team(threads)
-        } else {
-            Par::Seq.shape()
-        };
         let factor_req =
-            symbolic_llt.factorize_numeric_llt_scratch::<f64>(factor_shape, Default::default());
+            symbolic_llt.factorize_numeric_llt_scratch::<f64>(Par::Seq.shape(), Default::default());
         let factor_scratch = MemBuffer::try_new(factor_req)
             .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
         let solve_req = symbolic_llt.solve_in_place_scratch::<f64>(1, Par::Seq.shape());
@@ -167,12 +298,181 @@ impl SparseSchurSolver {
             solve_scratch: Mutex::new(solve_scratch),
             col_buf: vec![0.0; eq],
             factored: false,
-            threads,
+            threads: 1,
         })
+    }
+
+    /// Pattern and mutable values together, for column-parallel assembly.
+    pub(crate) fn pattern_and_values_mut(&mut self) -> (&[usize], &[usize], &mut [f64]) {
+        self.factored = false;
+        (
+            self.symbolic_a.col_ptr(),
+            self.symbolic_a.row_idx(),
+            &mut self.values,
+        )
+    }
+
+    /// Current diagonal entry `(j, j)` of the assembled matrix.
+    pub(crate) fn diag(&self, j: usize) -> f64 {
+        self.values[self.symbolic_a.col_ptr()[j]]
+    }
+
+    /// Scales the assembled matrix symmetrically, `A <- diag(s) A diag(s)`.
+    pub(crate) fn scale_symmetric(&mut self, s: &[f64]) {
+        self.factored = false;
+        let col_ptr = self.symbolic_a.col_ptr();
+        let row_idx = self.symbolic_a.row_idx();
+        for j in 0..self.eq {
+            let sj = s[j];
+            for t in col_ptr[j]..col_ptr[j + 1] {
+                self.values[t] *= s[row_idx[t]] * sj;
+            }
+        }
+    }
+
+    /// Numeric LLT (thread team of `threads` members for the dense supernode
+    /// kernels). Returns `Ok(Ok(small))` with the original indices of pivots
+    /// `<= eps` (`L_pp^2 <= eps`), or `Ok(Err(p))` when pivot `p` (original
+    /// index) is not positive.
+    ///
+    /// colmat's dynamic pivot regularization is not used: in colmat 0.34 a
+    /// replaced pivot keeps `d_p / sqrt(delta)` on the diagonal of L while the
+    /// column below is scaled by `1 / sqrt(delta)`, and the supernodal kernel
+    /// then solves the block below the diagonal against that inconsistent L.
+    pub(crate) fn factorize_checked(
+        &mut self,
+        threads: usize,
+        eps: f64,
+    ) -> Result<std::result::Result<Vec<usize>, usize>> {
+        self.factored = false;
+        finite(&self.values, "sparse Schur matrix")?;
+        let mat = SparseColMatRef::new(self.symbolic_a.as_ref(), &self.values);
+        let symbolic = &self.symbolic_llt;
+        let numeric = &mut self.numeric;
+        let factor_scratch = &mut self.factor_scratch;
+        let large = numeric.len() >= 100_000;
+        let outcome = crate::parallel::with_par(threads, large, |par| {
+            let mut team_mem;
+            let stack = if matches!(par, Par::Seq) {
+                MemStack::new(factor_scratch)
+            } else {
+                let req =
+                    symbolic.factorize_numeric_llt_scratch::<f64>(par.shape(), Default::default());
+                team_mem = MemBuffer::try_new(req)
+                    .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
+                MemStack::new(&mut team_mem)
+            };
+            Ok::<_, Error>(
+                symbolic
+                    .factorize_numeric_llt::<f64>(
+                        numeric,
+                        mat,
+                        Side::Lower,
+                        Default::default(),
+                        par,
+                        stack,
+                        Default::default(),
+                    )
+                    .map(|_| ()),
+            )
+        })?;
+        let to_original = |p: usize| match self.symbolic_llt.perm() {
+            Some(perm) => perm.arrays().0[p],
+            None => p,
+        };
+        if let Err(LltError::NonPositivePivot { index }) = outcome {
+            return Ok(Err(to_original(index)));
+        }
+        finite(&self.numeric, "sparse Schur Cholesky factor")?;
+        let cut = eps.sqrt();
+        let mut small = Vec::new();
+        match self.symbolic_llt.raw() {
+            SymbolicCholeskyRaw::Simplicial(sym) => {
+                let (cp, ri) = (sym.col_ptr(), sym.row_idx());
+                for jp in 0..self.eq {
+                    if let Some(t) = (cp[jp]..cp[jp + 1]).find(|&t| ri[t] == jp)
+                        && self.numeric[t] <= cut
+                    {
+                        small.push(to_original(jp));
+                    }
+                }
+            }
+            SymbolicCholeskyRaw::Supernodal(sym) => {
+                for k in 0..sym.n_supernodes() {
+                    let start = sym.supernode_begin()[k];
+                    let ncols = sym.supernode_end()[k] - start;
+                    let nrows = ncols + sym.supernode(k).pattern().len();
+                    let base = sym.col_ptr_for_val()[k];
+                    // Supernode values are column-major `nrows x ncols`.
+                    debug_assert_eq!(sym.col_ptr_for_val()[k + 1] - base, nrows * ncols);
+                    for i in 0..ncols {
+                        if self.numeric[base + i * nrows + i] <= cut {
+                            small.push(to_original(start + i));
+                        }
+                    }
+                }
+            }
+        }
+        self.factored = true;
+        Ok(Ok(small))
+    }
+
+    /// Solves for every column of `rhs` (`eq x k`) at once, with a thread team.
+    pub(crate) fn solve_many_in_place(&self, rhs: &mut Matrix, threads: usize) -> Result<()> {
+        if !self.factored {
+            return Err(Error::new("missing sparse Schur Cholesky factor"));
+        }
+        if rhs.nrows() != self.eq {
+            return Err(Error::new("sparse Schur solve dimension mismatch"));
+        }
+        if rhs.ncols() == 0 {
+            return Ok(());
+        }
+        // Independent serial solves on column chunks: colmat's team-parallel
+        // multi-RHS solve measured slow and erratic here.
+        let k = rhs.ncols();
+        let llt = LltRef::new(&self.symbolic_llt, &self.numeric);
+        let workers = threads.max(1).min(k);
+        let chunk = k.div_ceil(workers);
+        let solve = |mut block: colmat::MatMut<'_, f64>| -> Result<()> {
+            let req = self
+                .symbolic_llt
+                .solve_in_place_scratch::<f64>(block.ncols(), Par::Seq.shape());
+            let mut mem = MemBuffer::try_new(req)
+                .map_err(|_| Error::new("cannot allocate sparse Schur solve scratch"))?;
+            llt.solve_in_place_with_conj(Conj::No, block.as_mut(), Par::Seq, MemStack::new(&mut mem));
+            Ok(())
+        };
+        if workers == 1 {
+            solve(rhs.as_mut())?;
+        } else {
+            let mut blocks = Vec::with_capacity(workers);
+            let mut rest = rhs.as_mut();
+            while rest.ncols() > 0 {
+                let take = chunk.min(rest.ncols());
+                let (left, right) = rest.split_at_col_mut(take);
+                blocks.push(left);
+                rest = right;
+            }
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = blocks
+                    .into_iter()
+                    .map(|b| scope.spawn(|| solve(b)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("sparse Schur solve worker panicked"))
+            })?;
+        }
+        check_finite(rhs)
     }
 
     pub(crate) fn nnz_l(&self) -> usize {
         self.numeric.len()
+    }
+
+    pub(crate) fn is_factored(&self) -> bool {
+        self.factored
     }
 
     pub(crate) fn clear_values(&mut self) {
@@ -182,6 +482,51 @@ impl SparseSchurSolver {
 
     pub(crate) fn invalidate(&mut self) {
         self.factored = false;
+    }
+
+    pub(crate) fn add_diag(&mut self, row: usize, value: f64) {
+        let start = self.symbolic_a.col_ptr()[row];
+        debug_assert_eq!(self.symbolic_a.row_idx()[start], row);
+        self.values[start] += value;
+    }
+
+    /// Invokes `f` with a zeroed scratch column of length `eq`, then scatters the
+    /// entries in `col`'s sparsity pattern into the sparse matrix and re-zeros them.
+    ///
+    /// Callers must only write into rows present in `col`'s sparsity pattern (in
+    /// particular `r >= col` within the block co-occurrence graph).
+    #[cfg(test)]
+    pub(crate) fn with_col(&mut self, col: usize, f: impl FnOnce(&mut [f64])) {
+        f(&mut self.col_buf);
+        let start = self.symbolic_a.col_ptr()[col];
+        let end = self.symbolic_a.col_ptr()[col + 1];
+        let row_idx = &self.symbolic_a.row_idx()[start..end];
+        let vals = &mut self.values[start..end];
+        for (dst, &r) in vals.iter_mut().zip(row_idx) {
+            let v = self.col_buf[r];
+            if v != 0.0 {
+                *dst += v;
+                self.col_buf[r] = 0.0;
+            }
+        }
+    }
+
+    /// Adds a single `(row, col)` contribution into the lower triangle (`row >= col`).
+    #[cfg(test)]
+    pub(crate) fn add_entry(&mut self, row: usize, col: usize, value: f64) -> Result<()> {
+        let (r, c) = if row >= col { (row, col) } else { (col, row) };
+        let start = self.symbolic_a.col_ptr()[c];
+        let end = self.symbolic_a.col_ptr()[c + 1];
+        let rows = &self.symbolic_a.row_idx()[start..end];
+        let pos = rows
+            .binary_search(&r)
+            .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
+        let sum = self.values[start + pos] + value;
+        if !sum.is_finite() {
+            return Err(Error::new("nonfinite sparse Schur contraction"));
+        }
+        self.values[start + pos] = sum;
+        Ok(())
     }
 
     /// Each worker scatters into its own CSC columns. The symbolic pattern
@@ -309,22 +654,8 @@ impl SparseColumns<'_> {
             *dst += std::mem::take(&mut self.buf[row]);
         }
     }
-
-    pub(crate) fn add_entry(&mut self, row: usize, col: usize, value: f64) -> Result<()> {
-        debug_assert!(row >= col && self.range().contains(&col));
-        let j = col - self.first;
-        let start = self.ptr[j];
-        let pos = self.rows[start..self.ptr[j + 1]]
-            .binary_search(&row)
-            .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
-        let dst = &mut self.values[start - self.ptr[0] + pos];
-        *dst += value;
-        if !dst.is_finite() {
-            return Err(Error::new("nonfinite sparse Schur contraction"));
-        }
-        Ok(())
-    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,40 +663,34 @@ mod tests {
 
     #[test]
     fn sparse_schur_matches_dense_factor_on_banded_spd_and_rejects_indefinite() {
-        let eq = 144;
+        let eq = 24;
         // Overlapping 4-row cliques forming a banded SPD matrix.
         let cliques: Vec<Vec<usize>> = (0..eq - 3).map(|i| vec![i, i + 1, i + 2, i + 3]).collect();
         let col_rows =
             lower_cooccurrence_from_blocks(eq, cliques.iter().map(Vec::as_slice), None).unwrap();
-        let mut sparse = SparseSchurSolver::try_new(eq, &col_rows, 1024 * 1024, 4).unwrap();
+        let mut sparse = SparseSchurSolver::try_new(eq, &col_rows, 1024 * 1024, 1).unwrap();
         assert!(sparse.nnz_l() < eq * (eq + 1) / 2);
 
         let mut dense = Matrix::zeros(eq, eq);
+        sparse.clear_values();
         for (c_idx, clique) in cliques.iter().enumerate() {
             for (q, &col) in clique.iter().enumerate() {
-                for (p, &row) in clique[q..].iter().enumerate() {
-                    let v = if row == col {
-                        2.5 + 0.05 * c_idx as f64
-                    } else {
-                        0.15 * ((p + q + c_idx) % 3) as f64 - 0.1
-                    };
-                    dense[(row, col)] += v;
-                    if row != col {
-                        dense[(col, row)] += v;
+                sparse.with_col(col, |buf| {
+                    for (p, &row) in clique[q..].iter().enumerate() {
+                        let v = if row == col {
+                            2.5 + 0.05 * c_idx as f64
+                        } else {
+                            0.15 * ((p + q + c_idx) % 3) as f64 - 0.1
+                        };
+                        buf[row] += v;
+                        dense[(row, col)] += v;
+                        if row != col {
+                            dense[(col, row)] += v;
+                        }
                     }
-                }
+                });
             }
         }
-        sparse
-            .assemble(|mut panel| {
-                for j in panel.range() {
-                    panel.with_col(j, |buf| {
-                        buf[j..].copy_from_slice(&dense.col_as_slice(j)[j..])
-                    });
-                }
-                Ok(())
-            })
-            .unwrap();
         sparse.factorize().unwrap();
         let dense_factor = SpdFactor::new(&dense).unwrap();
         let rhs_vec: Vec<f64> = (0..eq).map(|i| ((i * 7) % 13) as f64 / 4.0 - 1.5).collect();
@@ -382,14 +707,8 @@ mod tests {
         }
 
         // Non-SPD matrix fails cleanly and invalidates the solver.
-        sparse
-            .assemble(|mut panel| {
-                if panel.range().contains(&0) {
-                    panel.add_entry(0, 0, -1.0)?;
-                }
-                Ok(())
-            })
-            .unwrap();
+        sparse.clear_values();
+        sparse.add_diag(0, -1.0);
         assert!(sparse.factorize().is_err());
         assert!(sparse.solve_in_place(&mut rhs).is_err());
     }

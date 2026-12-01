@@ -6,6 +6,8 @@
 
 - Real block-Schur assembly: runs of 1x1 (orthant) blocks are assembled as `A' D A` column by column (`DiagPart`), PSD blocks of side 2..15 by their svec kernel `F K F'` with sparse coefficient rows (`SmallPart`, `HF_SMALL_SIDE` caps the side), both column-parallel. Sparse Schur storage chooses an SDPA-style F1/F2/F3 contraction kernel per equality row. `PsdBlockDiagonal::apply` has a 1x1 fast path.
 
+- Sparse block-Schur storage with dense-column splitting: the 1x1 coordinates touching the most equality rows are split off as `M = M_s + U U'`; `M_s` is assembled column-parallel into CSC, Jacobi-scaled and factored by colmat's supernodal LLT under AMD, and `U` (plus pivots pinned on breakdown) is added back by a Woodbury correction. A per-refresh cost model (assembly, factor, low-rank setup, solves) chooses dense or sparse storage and the number of split columns. Overrides: `HF_SCHUR=auto|dense|sparse`, `HF_DENSE_COLS`, `HF_PIN_EPS`, `HF_SPARSE_KERNEL=dense`; `HF_SCHUR_LOG=1` prints the choice and per-refresh timings.
+
 ## 0.1.2
 
 - Fix premature `validation_failed` termination on `KktBackend::RealSchur` (reproduced on order-3 I3322) by enabling original-data candidate checking (`check_points = true`) on `RealSchur` just like `HermitianSchur` and retaining the lowest-error rejected candidate if an iteration or progress limit is reached.

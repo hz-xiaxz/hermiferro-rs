@@ -8,10 +8,9 @@ use crate::ipm::{
     ProblemData,
 };
 use crate::linalg::{Matrix, SpdFactor};
-use crate::schur::{MAX_SCHUR_BYTES, SparseSchur};
-use crate::schur_factor::{
-    SPARSE_DENSITY_DENOMINATOR, SPARSE_DENSITY_NUMERATOR, SparseSchurSolver,
-};
+use crate::schur::{MAX_SCHUR_BYTES, SparsePlan, SparseSchur};
+use crate::schur_factor::{SparseAnalysis, SparseSchurSolver};
+use crate::schur_split::{DenseColumn, SplitSchur};
 use crate::structured_kkt::{SchurBackend, StructuredKkt};
 use crate::{BlockPsdEquality, Error, Result, SparseCoo, block_diagonal::PsdBlockDiagonal};
 
@@ -149,7 +148,235 @@ pub(crate) enum SchurStorage {
         buffer: Option<Matrix>,
         factor: Option<SpdFactor>,
     },
-    Sparse(Box<SparseSchurSolver>),
+    Sparse(Box<SparseStorage>),
+}
+
+/// Sparse Schur storage: `M_s` over a fixed pattern, with the densest scalar
+/// coordinates split off as a low-rank correction (`schur_split`).
+pub(crate) struct SparseStorage {
+    pub(crate) split: SplitSchur,
+    plan: SparsePlan,
+    /// Dense storage for a refresh whose sparse factorization broke down
+    /// (only when the dense matrix fits the allocation guard).
+    dense_fits: bool,
+    fallback: Option<Matrix>,
+    fallback_factor: Option<SpdFactor>,
+    dense_active: bool,
+    pub(crate) fallbacks: usize,
+}
+
+/// How the block Schur storage is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchurMode {
+    /// Sparse when it is predicted faster than dense, or dense does not fit.
+    Auto,
+    Dense,
+    Sparse,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SchurOptions {
+    pub(crate) mode: SchurMode,
+    /// Fixed number of split-off dense columns instead of the cost-model choice.
+    pub(crate) dense_cols: Option<usize>,
+}
+
+impl SchurOptions {
+    /// `HF_SCHUR=auto|dense|sparse` and `HF_DENSE_COLS=k` (A/B overrides).
+    pub(crate) fn from_env() -> Self {
+        let mode = match std::env::var("HF_SCHUR").as_deref() {
+            Ok("dense") => SchurMode::Dense,
+            Ok("sparse") => SchurMode::Sparse,
+            _ => SchurMode::Auto,
+        };
+        let dense_cols = std::env::var("HF_DENSE_COLS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        Self { mode, dense_cols }
+    }
+}
+
+fn schur_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_SCHUR_LOG").is_some())
+}
+
+/// Per-refresh cost model, in seconds on one core of the reference machine
+/// (AMD EPYC 7742), for choosing dense or sparse storage. Factor rates are per
+/// flop with `m^3 / 3` flops for a dense Cholesky; assembly is the estimated
+/// kernel work of `SparseSchur::sparse_plan`. Calibrated on three bootstrap
+/// SDPs (m = 3845..10121) at 1 and 16 threads.
+mod cost {
+    /// Dense Cholesky.
+    const DENSE_RATE: f64 = 37e9;
+    /// Supernodal sparse Cholesky and multi-RHS solves.
+    const SPARSE_RATE: f64 = 25e9;
+    /// Single right-hand-side triangular solves (memory bound).
+    const SOLVE_RATE: f64 = 2e9;
+    /// Schur solves per refresh: about four KKT solves with refinement.
+    const SOLVES: f64 = 9.0;
+    /// Assembly work units per second.
+    const ASM_RATE: f64 = 0.7e9;
+    /// Column-at-a-time sparse assembly versus the dense path, one thread.
+    const SPARSE_ASM_PENALTY: f64 = 1.25;
+
+    fn speedup(per_thread: f64, threads: usize) -> f64 {
+        1.0 + per_thread * (threads.max(1) - 1) as f64
+    }
+
+    pub(super) fn dense(m: usize, asm_work: f64, threads: usize) -> f64 {
+        let m = m as f64;
+        asm_work / (ASM_RATE * speedup(0.2, threads))
+            + m * m * m / 3.0 / (DENSE_RATE * speedup(0.4, threads))
+            + SOLVES * 2.0 * m * m / SOLVE_RATE
+    }
+
+    /// `flops` and `nnz_l` of the sparse factor, `k` split-off columns.
+    pub(super) fn sparse(
+        m: usize,
+        asm_work: f64,
+        flops: f64,
+        nnz_l: f64,
+        k: usize,
+        threads: usize,
+    ) -> f64 {
+        let (m, k) = (m as f64, k as f64);
+        let rate = SPARSE_RATE * speedup(0.18, threads);
+        SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
+            + flops / rate
+            + 4.0 * k * nnz_l / rate
+            + 2.0 * m * k * k / rate
+            + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SOLVE_RATE
+    }
+}
+
+/// Smallest Schur order for which `SchurMode::Auto` considers sparse storage
+/// while the dense matrix fits.
+const SPARSE_MIN_ROWS: usize = 128;
+/// Sparse must be predicted this much faster than dense to be chosen.
+const SPARSE_MARGIN: f64 = 0.9;
+/// Candidate numbers of split-off dense columns.
+const DENSE_COL_CANDIDATES: [usize; 12] = [0, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256];
+
+/// Chooses sparse storage and its dense columns, or `None` for dense.
+fn select_sparse(
+    assembler: &SparseSchur,
+    eq: usize,
+    dense_fits: bool,
+    max_schur_bytes: usize,
+    threads: usize,
+    options: SchurOptions,
+) -> Option<SparseStorage> {
+    if options.mode == SchurMode::Dense
+        || (options.mode == SchurMode::Auto && dense_fits && eq < SPARSE_MIN_ROWS)
+    {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let mut scalars = assembler.scalar_blocks();
+    scalars.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    // Dense columns touch many rows; do not split off short ones.
+    let min_rows = (eq / 64).max(32);
+    let ks: Vec<usize> = match options.dense_cols {
+        Some(k) => vec![k.min(scalars.len())],
+        None => DENSE_COL_CANDIDATES
+            .iter()
+            .copied()
+            .filter(|&k| k == 0 || (k <= scalars.len() && scalars[k - 1].1 >= min_rows))
+            .collect(),
+    };
+    let dense_lower = eq.saturating_mul(eq + 1) / 2;
+    // Patterns denser than this cannot win against dense storage.
+    let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
+    let plan0 = assembler.sparse_plan(&[]).ok()?;
+    let asm_work = plan0.work;
+    if schur_log() {
+        eprintln!("HF_SCHUR assembly work {asm_work:.3e}, deferred entries {}", plan0.deferred);
+    }
+    drop(plan0);
+    let dense_cost = cost::dense(eq, asm_work, threads);
+    let nblocks = assembler.block_count();
+    let mut best: Option<(f64, usize, SparseAnalysis)> = None;
+    let mut worse = 0;
+    for &k in &ks {
+        let mut exclude = vec![false; nblocks];
+        for &(b, _) in &scalars[..k] {
+            exclude[b] = true;
+        }
+        let Some(col_rows) = assembler.row_cooccurrence_excluding(&exclude, abort) else {
+            if schur_log() {
+                eprintln!("HF_SCHUR candidate k={k}: pattern too dense");
+            }
+            continue;
+        };
+        let Ok(analysis) = SparseAnalysis::new(eq, &col_rows) else {
+            continue;
+        };
+        drop(col_rows);
+        let predicted = cost::sparse(
+            eq,
+            asm_work,
+            analysis.factor_flops(),
+            analysis.solve_nnz(),
+            k,
+            threads,
+        );
+        if schur_log() {
+            eprintln!(
+                "HF_SCHUR candidate k={k} nnz(M_s)={} nnz(L)={} flops={:.3e} predicted={:.4}s (dense {:.4}s) t={:.2}s",
+                analysis.nnz_a(),
+                analysis.nnz_l(),
+                analysis.factor_flops(),
+                predicted,
+                dense_cost,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
+            best = Some((predicted, k, analysis));
+            worse = 0;
+        } else {
+            worse += 1;
+            if worse >= 2 {
+                break;
+            }
+        }
+    }
+    let (predicted, k, analysis) = best?;
+    let chosen = match options.mode {
+        SchurMode::Sparse => true,
+        _ => !dense_fits || predicted < SPARSE_MARGIN * dense_cost,
+    };
+    if schur_log() {
+        eprintln!(
+            "HF_SCHUR choice: {} (k={k}, sparse {predicted:.4}s vs dense {dense_cost:.4}s per refresh, assembly work {asm_work:.3e}, threads {threads}, analysis {:.2}s)",
+            if chosen { "sparse" } else { "dense" },
+            started.elapsed().as_secs_f64()
+        );
+    }
+    if !chosen {
+        return None;
+    }
+    let mut exclude = vec![false; nblocks];
+    let mut dense = Vec::with_capacity(k);
+    for &(b, _) in &scalars[..k] {
+        exclude[b] = true;
+        let (rows, coef) = assembler.scalar_block_column(b)?;
+        dense.push(DenseColumn { block: b, rows, coef });
+    }
+    let w_bytes = eq.saturating_mul(k).saturating_mul(size_of::<f64>());
+    let solver =
+        SparseSchurSolver::from_analysis(analysis, max_schur_bytes.saturating_sub(w_bytes)).ok()?;
+    let plan = assembler.sparse_plan(&exclude).ok()?;
+    Some(SparseStorage {
+        split: SplitSchur::new(solver, dense, eq),
+        plan,
+        dense_fits,
+        fallback: None,
+        fallback_factor: None,
+        dense_active: false,
+        fallbacks: 0,
+    })
 }
 
 pub(crate) struct BlockKktBackend {
@@ -169,6 +396,15 @@ impl BlockKktBackend {
         max_schur_bytes: usize,
         threads: usize,
     ) -> Result<Self> {
+        Self::new_with_schur_options(data, max_schur_bytes, threads, SchurOptions::from_env())
+    }
+
+    pub(crate) fn new_with_schur_options(
+        data: &ProblemData,
+        max_schur_bytes: usize,
+        threads: usize,
+        options: SchurOptions,
+    ) -> Result<Self> {
         let layout = Layout::new(&data.a, &data.cones)?;
         if data.b[layout.eq..].iter().any(|&v| v != 0.) {
             return Err(Error::new("block Schur requires zero cone offsets"));
@@ -187,19 +423,16 @@ impl BlockKktBackend {
         let assembler = SparseSchur::new(&form)?;
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;
-        let dense_lower = eq.saturating_mul(eq.saturating_add(1)) / 2;
         let mut sparse_selected = None;
         if eq > 0 && layout.sides.len() > 1 {
-            let abort_nnz = dense_fits.then_some(
-                dense_lower.saturating_mul(SPARSE_DENSITY_NUMERATOR) / SPARSE_DENSITY_DENOMINATOR,
+            sparse_selected = select_sparse(
+                &assembler,
+                eq,
+                dense_fits,
+                max_schur_bytes,
+                threads.max(1),
+                options,
             );
-            if let Some(col_rows) = assembler.row_cooccurrence(abort_nnz)
-                && let Ok(solver) =
-                    SparseSchurSolver::try_new(eq, &col_rows, max_schur_bytes, threads)
-                && (!dense_fits || (eq >= 128 && solver.nnz_l().saturating_mul(4) < dense_lower))
-            {
-                sparse_selected = Some(solver);
-            }
         }
         let schur_storage = if let Some(sparse) = sparse_selected {
             SchurStorage::Sparse(Box::new(sparse))
@@ -268,7 +501,13 @@ impl SchurBackend for BlockKktBackend {
                     *buffer = Some(old_factor.into_matrix());
                 }
             }
-            SchurStorage::Sparse(sparse) => sparse.invalidate(),
+            SchurStorage::Sparse(st) => {
+                st.split.invalidate();
+                st.dense_active = false;
+                if let Some(old_factor) = st.fallback_factor.take() {
+                    st.fallback = Some(old_factor.into_matrix());
+                }
+            }
         }
         let mut block = 0;
         // With identity scaling the Schur matrix is F F', which is diagonal
@@ -337,11 +576,58 @@ impl SchurBackend for BlockKktBackend {
                     )?);
                 }
             }
-            SchurStorage::Sparse(sparse) => {
-                self.assembler
-                    .assemble_blocks_sparse_into(&self.scaling, sparse)?;
-                if eq > 0 {
-                    sparse.factorize()?;
+            SchurStorage::Sparse(st) => {
+                let threads = self.threads;
+                let started = std::time::Instant::now();
+                let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
+                self.assembler.assemble_sparse_parallel(
+                    &st.plan,
+                    &self.scaling,
+                    col_ptr,
+                    row_idx,
+                    values,
+                    threads,
+                )?;
+                let assembled = started.elapsed().as_secs_f64();
+                let blocks = self.scaling.blocks();
+                let factored = st.split.factorize(|b| blocks[b][(0, 0)], threads);
+                if schur_log() {
+                    let t = st.split.timings;
+                    let ph = *self.assembler.last_phase.lock().unwrap();
+                    eprintln!(
+                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3}",
+                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5]
+                    );
+                    eprintln!(
+                        "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} {}",
+                        st.split.rank(),
+                        st.split.pinned(),
+                        assembled,
+                        t[0],
+                        t[3],
+                        t[1],
+                        t[2],
+                        match &factored {
+                            Ok(()) => "ok".to_string(),
+                            Err(e) => format!("failed: {e}"),
+                        }
+                    );
+                }
+                if let Err(err) = factored {
+                    // The sparse factor of M_s broke down (M_s is far more
+                    // singular than M near the boundary). Use dense storage for
+                    // this refresh when it fits.
+                    if !st.dense_fits {
+                        return Err(err);
+                    }
+                    st.fallbacks += 1;
+                    let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
+                    self.assembler
+                        .assemble_blocks_lower_parallel_into(&self.scaling, schur, threads)?;
+                    let schur = st.fallback.take().expect("assembled Schur buffer");
+                    st.fallback_factor =
+                        Some(SpdFactor::from_checked_lower_owned_with_threads(schur, threads)?);
+                    st.dense_active = true;
                 }
             }
         }
@@ -366,7 +652,16 @@ impl SchurBackend for BlockKktBackend {
                 .as_ref()
                 .ok_or_else(|| Error::new("missing block Schur factor"))?
                 .solve_matrix_in_place(rhs),
-            SchurStorage::Sparse(sparse) => sparse.solve_in_place(rhs),
+            SchurStorage::Sparse(st) => {
+                if st.dense_active {
+                    st.fallback_factor
+                        .as_ref()
+                        .ok_or_else(|| Error::new("missing block Schur factor"))?
+                        .solve_matrix_in_place(rhs)
+                } else {
+                    st.split.solve_in_place(rhs)
+                }
+            }
         }
     }
 
@@ -377,7 +672,7 @@ impl SchurBackend for BlockKktBackend {
     fn solver_info(&self) -> LinearSolverInfo {
         let nnz_l = match &self.schur_storage {
             SchurStorage::Dense { .. } => self.layout.eq * (self.layout.eq + 1) / 2,
-            SchurStorage::Sparse(sparse) => sparse.nnz_l(),
+            SchurStorage::Sparse(st) => st.split.sparse.nnz_l(),
         };
         LinearSolverInfo {
             name: "block-schur",
@@ -1277,5 +1572,143 @@ mod tests {
             assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()));
         }
         assert_real_kkt_residual(&data, &mut comp, &rhs, &xd, &zd);
+    }
+
+    /// 2x2 PSD blocks on row pairs, local scalar coordinates, and four scalar
+    /// coordinates that each touch about half of the rows (the dense columns).
+    /// The last two rows are touched only by dense columns, so `M_s` is
+    /// singular there once the dense columns are split off.
+    fn split_fixture(dense_h: f64) -> (ProblemData, CompositeCone) {
+        let eq = 64;
+        let num_psd = (eq - 2) / 2;
+        let local = eq - 2;
+        let ndense = 4;
+        let psd_width = 3 * num_psd;
+        let n = psd_width + local + ndense;
+        let mut cones = vec![ConeSpec::Zero(eq)];
+        cones.extend(std::iter::repeat_n(ConeSpec::RealPsd(2), num_psd));
+        cones.push(ConeSpec::Nonnegative(local + ndense));
+        let mut e = vec![vec![0.0; n]; eq];
+        for b in 0..num_psd {
+            let next = (b + 1) % num_psd;
+            e[2 * b][3 * b] = 1.0 + 0.1 * b as f64;
+            e[2 * b][3 * b + 1] = 0.4;
+            e[2 * b + 1][3 * b + 2] = -0.8;
+            e[2 * b + 1][3 * next] = 0.3;
+        }
+        for r in 0..local {
+            e[r][psd_width + r] = 0.9 + 0.01 * r as f64;
+            if r + 1 < local {
+                e[r + 1][psd_width + r] = -0.25;
+            }
+        }
+        for c in 0..ndense {
+            let col = psd_width + local + c;
+            for (r, row) in e.iter_mut().enumerate() {
+                if (r + c) % 2 == 0 || r % 5 == c {
+                    row[col] = 0.5 + 0.1 * c as f64 - 0.01 * (r % 7) as f64;
+                }
+            }
+        }
+        // Rows eq-2 and eq-1 keep only dense coordinates, with independent coefficients.
+        for c in 0..ndense {
+            let col = psd_width + local + c;
+            e[eq - 2][col] = if c % 2 == 0 { 1.0 + 0.2 * c as f64 } else { 0.0 };
+            e[eq - 1][col] = if c % 2 == 1 { 0.7 + 0.1 * c as f64 } else { 0.3 };
+        }
+        let d: Vec<f64> = (0..n).map(|j| 0.6 + 0.02 * (j % 11) as f64).collect();
+        let a = selector(&e, &d);
+        let settings = IpmSettings::default();
+        let data = ProblemData::new(&vec![0.1; n], &a, &vec![0.0; eq + n], &cones, &settings);
+        let mut comp = CompositeCone::new(&cones, true);
+        let mut s_vec = vec![0.0; eq + n];
+        let mut z_vec = vec![0.0; eq + n];
+        for b in 0..num_psd {
+            let off = eq + 3 * b;
+            s_vec[off] = 1.5 + 0.05 * b as f64;
+            s_vec[off + 1] = 0.2;
+            s_vec[off + 2] = 2.0 + 0.03 * b as f64;
+            z_vec[off] = 0.8 + 0.02 * b as f64;
+            z_vec[off + 1] = -0.15;
+            z_vec[off + 2] = 1.3 + 0.04 * b as f64;
+        }
+        for k in 0..local + ndense {
+            let off = eq + psd_width + k;
+            // Scalings h = z / s spread over many orders of magnitude.
+            let h = if k >= local { dense_h } else { 10f64.powi((k % 9) as i32 - 4) };
+            s_vec[off] = 1.0;
+            z_vec[off] = h;
+        }
+        assert!(comp.update_scaling(&s_vec, &z_vec));
+        (data, comp)
+    }
+
+    #[test]
+    fn split_sparse_schur_matches_dense_factor_with_dense_columns() {
+        let settings = IpmSettings::default();
+        for dense_h in [1.0, 1e-6, 1e6, 1e10] {
+            let (data, comp) = split_fixture(dense_h);
+            let eq = Layout::new(&data.a, &data.cones).unwrap().eq;
+            let dense_opts = SchurOptions {
+                mode: SchurMode::Dense,
+                dense_cols: None,
+            };
+            let mut dense = BlockKkt::new(
+                BlockKktBackend::new_with_schur_options(&data, MAX_SCHUR_BYTES, 1, dense_opts)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(dense.update(&comp, &settings));
+            let rhs = Matrix::from_fn(eq, 1, |i, _| ((i * 7 % 13) as f64 - 6.0) / 5.0);
+            let mut expected = rhs.clone();
+            dense.backend.solve_schur_in_place(&mut expected).unwrap();
+            let scale = (0..eq).fold(0.0f64, |m, i| m.max(expected[(i, 0)].abs()));
+            for (k, threads) in [(0, 1), (4, 1), (4, 3), (2, 2)] {
+                let opts = SchurOptions {
+                    mode: SchurMode::Sparse,
+                    dense_cols: Some(k),
+                };
+                let backend =
+                    BlockKktBackend::new_with_schur_options(&data, MAX_SCHUR_BYTES, threads, opts)
+                        .unwrap();
+                let mut sparse = BlockKkt::new(backend).unwrap();
+                assert!(sparse.update(&comp, &settings), "h={dense_h} k={k}");
+                let SchurStorage::Sparse(st) = &sparse.backend.schur_storage else {
+                    panic!("expected sparse Schur storage");
+                };
+                assert!(!st.dense_active, "h={dense_h} k={k}: fell back to dense");
+                assert_eq!(st.split.dense.len(), k);
+                if k == 4 {
+                    // The two rows touched only by dense columns are pinned.
+                    assert!(st.split.pinned() >= 2, "h={dense_h}: {}", st.split.pinned());
+                }
+                let mut actual = rhs.clone();
+                sparse.backend.solve_schur_in_place(&mut actual).unwrap();
+                for i in 0..eq {
+                    let (a, b) = (actual[(i, 0)], expected[(i, 0)]);
+                    assert!(
+                        (a - b).abs() <= 1e-8 * scale,
+                        "h={dense_h} k={k} t={threads} row {i}: {a} vs {b}"
+                    );
+                }
+                // Full KKT solve with refinement against the original operator.
+                let n = data.n;
+                let full: Vec<f64> = (0..n + data.m)
+                    .map(|i| ((i * 13 % 23) as f64 - 11.0) / 7.0)
+                    .collect();
+                sparse.set_rhs(&full[..n], &full[n..]);
+                dense.set_rhs(&full[..n], &full[n..]);
+                let (mut xs, mut zs) = (vec![0.0; n], vec![0.0; data.m]);
+                let (mut xd, mut zd) = (vec![0.0; n], vec![0.0; data.m]);
+                assert!(sparse.solve(Some(&mut xs), Some(&mut zs), &settings));
+                assert!(dense.solve(Some(&mut xd), Some(&mut zd), &settings));
+                for (&a, &b) in xs.iter().chain(&zs).zip(xd.iter().chain(&zd)) {
+                    assert!(
+                        (a - b).abs() < 1e-9 * (1.0 + b.abs()),
+                        "h={dense_h} k={k}: {a} vs {b}"
+                    );
+                }
+            }
+        }
     }
 }

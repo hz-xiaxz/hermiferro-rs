@@ -76,6 +76,18 @@ const SMALL_BLOCK_SIDE: usize = 16;
 const DENSE_GEMM_MIN_ROWS: usize = 32;
 
 impl RowKernel {
+    /// Estimated cost of row work with this kernel (same model as `choose`).
+    fn cost(self, side: usize, nnz: usize, touched: usize, targets: usize) -> f64 {
+        let (side, nnz, touched, targets) =
+            (side as f64, nnz as f64, touched as f64, targets as f64);
+        let setup = 2.0 * nnz * side + side * touched;
+        match self {
+            Self::Pairs => 3.0 * nnz * targets,
+            Self::Products => setup + side * touched + targets * touched,
+            Self::Gemm => setup + GEMM_FLOP_COST * 0.5 * side * side * touched + targets,
+        }
+    }
+
     /// Estimated multiply-adds for a row with `nnz` entries over `touched`
     /// distinct indices that contracts against `targets` entries.
     fn choose(side: usize, nnz: usize, touched: usize, targets: usize) -> Self {
@@ -100,7 +112,34 @@ impl RowKernel {
         }
     }
 }
+/// Column-parallel sparse assembly plan (see `SparseSchur::sparse_plan`).
+pub(crate) struct SparsePlan {
+    /// Total estimated assembly work (`cost` summed).
+    pub(crate) work: f64,
+    /// Contributions to rows above the source column (applied after the
+    /// column-parallel pass).
+    pub(crate) deferred: usize,
+    m: usize,
+    /// Per `DiagPart` coordinate: left out (split off as a dense column).
+    diag_skip: Vec<bool>,
+    /// Per Schur column `j`: `(block, general row p)` of the remaining blocks
+    /// whose row `p` is equality row `j` ...
+    gptr: Vec<usize>,
+    gent: Vec<(u32, u32)>,
+    /// ... and `(block, singleton q)` likewise.
+    sptr: Vec<usize>,
+    sent: Vec<(u32, u32)>,
+    /// Estimated work per column, for load balance.
+    cost: Vec<f64>,
+    /// Use the dense path's whole-row kernel choice (`HF_SPARSE_KERNEL=dense`)
+    /// instead of the per-row cost model.
+    dense_kernels: bool,
+}
+
 pub struct SparseSchur {
+    /// Seconds per phase of the last sparse assembly, summed over workers:
+    /// scalar, small, singleton, general rows, gather, deferred (serial).
+    pub(crate) last_phase: std::sync::Mutex<[f64; 6]>,
     m: usize,
     blocks: Vec<Block>,
     diag: DiagPart,
@@ -592,6 +631,7 @@ impl SparseSchur {
             });
         }
         let mut schur = Self {
+            last_phase: std::sync::Mutex::new([0.0; 6]),
             m,
             blocks: rows
                 .into_iter()
@@ -843,6 +883,7 @@ impl SparseSchur {
     }
 
     /// Lower-triangle row co-occurrence graph across PSD blocks (only for multi-block models).
+    #[cfg(test)]
     pub(crate) fn row_cooccurrence(
         &self,
         abort_if_nnz_exceeds: Option<usize>,
@@ -884,11 +925,381 @@ impl SparseSchur {
         )
     }
 
-    /// Assembles the lower Schur triangle into sparse storage by column
-    /// panels (`SparseSchurSolver::assemble`). General rows use the kernel
-    /// chosen for them in `new`; a row's value for a singleton row above it
-    /// lands in that singleton's column and is formed by pair contraction in
-    /// the panel that owns the column.
+    /// Number of cone blocks.
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Scalar (1x1) blocks assembled by `DiagPart`, as `(block, equality rows)`.
+    /// These are the candidates for dense-column splitting.
+    pub(crate) fn scalar_blocks(&self) -> Vec<(usize, usize)> {
+        self.diag
+            .block_of
+            .iter()
+            .enumerate()
+            .map(|(k, &b)| (b, self.diag.kptr[k + 1] - self.diag.kptr[k]))
+            .collect()
+    }
+
+    /// Sorted equality rows and coefficients of a scalar block's coordinate.
+    pub(crate) fn scalar_block_column(&self, block: usize) -> Option<(Vec<usize>, Vec<f64>)> {
+        let k = self.diag.block_of.binary_search(&block).ok()?;
+        let range = self.diag.kptr[k]..self.diag.kptr[k + 1];
+        Some((
+            self.diag.krow[range.clone()].to_vec(),
+            self.diag.kval[range].to_vec(),
+        ))
+    }
+
+    /// Plan for `assemble_sparse_parallel`, leaving out the scalar blocks
+    /// marked in `exclude` (indexed by block; empty excludes none).
+    pub(crate) fn sparse_plan(&self, exclude: &[bool]) -> Result<SparsePlan> {
+        let nb = self.blocks.len();
+        let excluded = |b: usize| exclude.get(b).copied().unwrap_or(false);
+        if !exclude.is_empty() && exclude.len() != nb {
+            return Err(Error::new("sparse Schur exclusion mask length mismatch"));
+        }
+        if (0..nb).any(|b| excluded(b) && !self.diag.is_fast(b)) {
+            return Err(Error::new("only scalar blocks can be split off the sparse Schur"));
+        }
+        let m = self.m;
+        let diag_skip: Vec<bool> = self.diag.block_of.iter().map(|&b| excluded(b)).collect();
+        let mut per_row_g: Vec<Vec<(u32, u32)>> = vec![Vec::new(); m];
+        let mut per_row_s: Vec<Vec<(u32, u32)>> = vec![Vec::new(); m];
+        let mut cost = vec![0.0f64; m];
+        for (b, block) in self.blocks.iter().enumerate() {
+            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            let n_sing = block.singletons.len();
+            for (q, (j, _)) in block.singletons.iter().enumerate() {
+                per_row_s[*j].push((b as u32, q as u32));
+                cost[*j] += 4.0 * (n_sing - q) as f64;
+            }
+            for (p, (j, entries)) in block.rows.iter().enumerate() {
+                per_row_g[*j].push((b as u32, p as u32));
+                let targets = n_sing + block.rows.len() - p;
+                cost[*j] += block.kernels[p].cost(
+                    block.side,
+                    entries.len(),
+                    block.touched[p].len(),
+                    targets,
+                );
+            }
+        }
+        for (j, c) in cost.iter_mut().enumerate() {
+            if !self.diag.jptr.is_empty() {
+                for &(k, _, pos) in &self.diag.jent[self.diag.jptr[j]..self.diag.jptr[j + 1]] {
+                    if !diag_skip[k] {
+                        *c += (self.diag.kptr[k + 1] - self.diag.kptr[k] - pos) as f64;
+                    }
+                }
+            }
+            *c += self.small.column_cost(j) + 1.0;
+        }
+        let flatten = |rows: Vec<Vec<(u32, u32)>>| {
+            let mut ptr = Vec::with_capacity(m + 1);
+            ptr.push(0);
+            let mut ent = Vec::new();
+            for r in rows {
+                ent.extend(r);
+                ptr.push(ent.len());
+            }
+            (ptr, ent)
+        };
+        let mut deferred = 0usize;
+        for (b, block) in self.blocks.iter().enumerate() {
+            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            for (j, _) in &block.rows {
+                deferred += block.singletons.partition_point(|(i, _)| *i < *j);
+            }
+        }
+        if std::env::var_os("HF_SCHUR_LOG").is_some() {
+            // Structure only: general rows by kernel (count, estimated cost).
+            let mut stat = [(0usize, 0.0f64); 3];
+            let mut by_side: std::collections::BTreeMap<(usize, usize), (usize, usize, f64, usize)> =
+                Default::default();
+            for (b, block) in self.blocks.iter().enumerate() {
+                if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+                    continue;
+                }
+                let n_sing = block.singletons.len();
+                for (p, (_, entries)) in block.rows.iter().enumerate() {
+                    let k = block.kernels[p];
+                    let s = &mut stat[k as usize];
+                    let c = k.cost(
+                        block.side,
+                        entries.len(),
+                        block.touched[p].len(),
+                        n_sing + block.rows.len() - p,
+                    );
+                    let e = by_side.entry((block.side, k as usize)).or_default();
+                    e.0 += 1;
+                    e.1 = e.1.max(n_sing + block.rows.len());
+                    e.2 += c;
+                    e.3 += entries.len();
+                    s.0 += 1;
+                    s.1 += k.cost(
+                        block.side,
+                        entries.len(),
+                        block.touched[p].len(),
+                        n_sing + block.rows.len() - p,
+                    );
+                }
+            }
+            eprintln!(
+                "HF_SCHUR kernels: pairs {} ({:.2e}) products {} ({:.2e}) gemm {} ({:.2e})",
+                stat[0].0, stat[0].1, stat[1].0, stat[1].1, stat[2].0, stat[2].1
+            );
+            for ((side, k), (n, rows, c, nnz)) in by_side {
+                eprintln!("HF_SCHUR kernels side {side} kernel {k}: rows {n} max-block-rows {rows} cost {c:.2e} avg-nnz {:.1}", nnz as f64 / n as f64);
+            }
+        }
+        let (gptr, gent) = flatten(per_row_g);
+        let (sptr, sent) = flatten(per_row_s);
+        Ok(SparsePlan {
+            deferred,
+            work: cost.iter().sum(),
+            m,
+            dense_kernels: std::env::var("HF_SPARSE_KERNEL").as_deref() == Ok("dense"),
+            diag_skip,
+            gptr,
+            gent,
+            sptr,
+            sent,
+            cost,
+        })
+    }
+
+    /// Assembles the lower triangle of the Schur matrix without the excluded
+    /// scalar blocks into CSC `values` over the pattern `(col_ptr, row_idx)`,
+    /// which must contain every co-occurring row pair of the included blocks.
+    ///
+    /// Columns are filled in parallel: each worker accumulates whole columns
+    /// in a private dense scratch column and gathers it into `values`. The few
+    /// contributions of a general row to singleton rows above it are deferred
+    /// and added afterwards in source-column order, so the result does not
+    /// depend on the thread count.
+    pub(crate) fn assemble_sparse_parallel(
+        &self,
+        plan: &SparsePlan,
+        scaling: &PsdBlockDiagonal,
+        col_ptr: &[usize],
+        row_idx: &[usize],
+        values: &mut [f64],
+        threads: usize,
+    ) -> Result<()> {
+        let blocks: Vec<&Matrix> = scaling.blocks().iter().collect();
+        if blocks.len() != self.blocks.len() {
+            return Err(Error::new("Schur scaling block count mismatch"));
+        }
+        let m = self.m;
+        if plan.m != m || col_ptr.len() != m + 1 || values.len() != row_idx.len() {
+            return Err(Error::new("sparse Schur plan dimension mismatch"));
+        }
+        for (block, &w) in self.blocks.iter().zip(&blocks) {
+            check_symmetric(w)?;
+            if w.nrows() != block.side {
+                return Err(Error::new("Schur scaling side mismatch"));
+            }
+        }
+        let hdiag: Vec<f64> = self
+            .diag
+            .block_of
+            .iter()
+            .map(|&b| {
+                let w = blocks[b][(0, 0)];
+                w * w
+            })
+            .collect();
+        let (small_ptr, small_k) = if self.small.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.small.kernels(&blocks)
+        };
+        let workers = threads.max(1);
+        // Column chunks of roughly equal estimated cost, handed out dynamically.
+        let total: f64 = plan.cost.iter().sum();
+        let nchunk = if workers == 1 { 1 } else { workers * 8 };
+        let mut bounds = vec![0usize];
+        let mut acc = 0.0;
+        for (j, &c) in plan.cost.iter().enumerate() {
+            acc += c;
+            if bounds.len() < nchunk && acc * nchunk as f64 >= total * bounds.len() as f64 {
+                bounds.push(j + 1);
+            }
+        }
+        if bounds.last() != Some(&m) {
+            bounds.push(m);
+        }
+        let mut chunks = Vec::with_capacity(bounds.len() - 1);
+        let mut rest: &mut [f64] = &mut *values;
+        for edge in bounds.windows(2) {
+            let len = col_ptr[edge[1]] - col_ptr[edge[0]];
+            let (left, right) = std::mem::take(&mut rest).split_at_mut(len);
+            chunks.push(std::sync::Mutex::new(Some((edge[0], edge[1], left))));
+            rest = right;
+        }
+        let chunk_deferred: Vec<std::sync::Mutex<Vec<(usize, usize, f64)>>> =
+            (0..chunks.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let phase = std::sync::Mutex::new([0.0f64; 6]);
+        let fill_chunk = |j0: usize,
+                          j1: usize,
+                          vals: &mut [f64],
+                          scratch: &mut [f64],
+                          work: &mut GeneralRowWork,
+                          g: &mut [f64],
+                          cursors: &mut Vec<usize>,
+                          deferred: &mut Vec<(usize, usize, f64)>,
+                          tt: &mut [f64; 6]| {
+            let base = col_ptr[j0];
+            for j in j0..j1 {
+                let t0 = std::time::Instant::now();
+                if !self.diag.jptr.is_empty() {
+                    let d = &self.diag;
+                    for &(k, a, pos) in &d.jent[d.jptr[j]..d.jptr[j + 1]] {
+                        if plan.diag_skip[k] {
+                            continue;
+                        }
+                        let s = a * hdiag[k];
+                        for t in d.kptr[k] + pos..d.kptr[k + 1] {
+                            scratch[d.krow[t]] += d.kval[t] * s;
+                        }
+                    }
+                }
+                let t1 = std::time::Instant::now();
+                tt[0] += (t1 - t0).as_secs_f64();
+                if !self.small.is_empty() {
+                    self.small.fill_column(j, &small_ptr, &small_k, scratch, g);
+                }
+                let t2 = std::time::Instant::now();
+                tt[1] += (t2 - t1).as_secs_f64();
+                for &(b, q) in &plan.sent[plan.sptr[j]..plan.sptr[j + 1]] {
+                    let block = &self.blocks[b as usize];
+                    let w = blocks[b as usize];
+                    let (_, bq) = &block.singletons[q as usize];
+                    if block.singletons.len() >= 32 {
+                        // Bucketed by coefficient column, as in the dense path:
+                        // contiguous reads of W instead of four scattered ones.
+                        cursors.clear();
+                        cursors.extend(
+                            block
+                                .sing_buckets
+                                .iter()
+                                .map(|bk| bk.rows.partition_point(|&i| i < j)),
+                        );
+                        accumulate_singleton_col(j, bq, w, &block.sing_buckets, cursors, scratch);
+                        continue;
+                    }
+                    let w_br = w.col_as_slice(bq.row);
+                    let w_bc = w.col_as_slice(bq.col);
+                    let b_val = 2.0 * bq.value;
+                    for (i, a) in &block.singletons[q as usize..] {
+                        let coeff = a.value * b_val;
+                        scratch[*i] +=
+                            coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
+                    }
+                }
+                let t3 = std::time::Instant::now();
+                tt[2] += (t3 - t2).as_secs_f64();
+                for &(b, p) in &plan.gent[plan.gptr[j]..plan.gptr[j + 1]] {
+                    let block = &self.blocks[b as usize];
+                    let p = p as usize;
+                    let kernel = if plan.dense_kernels {
+                        block.dense_kernel
+                    } else {
+                        block.kernels[p]
+                    };
+                    if kernel == RowKernel::Pairs {
+                        pair_row_into_column(block, blocks[b as usize], p, scratch, deferred);
+                        continue;
+                    }
+                    general_row_values(block, blocks[b as usize], p, kernel, work);
+                    for (i, &value) in row_targets(block, p).zip(&work.vals) {
+                        if i >= j {
+                            scratch[i] += value;
+                        } else {
+                            deferred.push((i, j, value));
+                        }
+                    }
+                }
+                let t4 = std::time::Instant::now();
+                tt[3] += (t4 - t3).as_secs_f64();
+                for t in col_ptr[j]..col_ptr[j + 1] {
+                    let r = row_idx[t];
+                    vals[t - base] = scratch[r];
+                    scratch[r] = 0.0;
+                }
+                tt[4] += t4.elapsed().as_secs_f64();
+                debug_assert!(
+                    scratch.iter().all(|&x| x == 0.0),
+                    "sparse Schur contribution outside the pattern in column {j}"
+                );
+            }
+        };
+        let run_worker = || {
+            let mut scratch = vec![0.0; m];
+            let mut work = GeneralRowWork::default();
+            let mut g = [0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
+            let mut cursors = Vec::new();
+            let mut tt = [0.0f64; 6];
+            for (c, chunk) in chunks.iter().enumerate() {
+                let Some((j0, j1, vals)) = chunk.lock().unwrap().take() else {
+                    continue;
+                };
+                let mut deferred = chunk_deferred[c].lock().unwrap();
+                fill_chunk(
+                    j0,
+                    j1,
+                    vals,
+                    &mut scratch,
+                    &mut work,
+                    &mut g,
+                    &mut cursors,
+                    &mut deferred,
+                    &mut tt,
+                );
+            }
+            let mut total = phase.lock().unwrap();
+            for (a, b) in total.iter_mut().zip(tt) {
+                *a += b;
+            }
+        };
+        if workers == 1 || chunks.len() <= 1 {
+            run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers.min(chunks.len()) {
+                    scope.spawn(run_worker);
+                }
+            });
+        }
+        drop(chunks);
+        // Chunks hold increasing column ranges and each lists its entries in
+        // column order, so this order does not depend on the thread count.
+        let t5 = std::time::Instant::now();
+        for list in chunk_deferred {
+            for (i, j, value) in list.into_inner().unwrap() {
+                // Lower-triangle entry (j, i): column i, row j > i.
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                let pos = rows
+                    .binary_search(&j)
+                    .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
+                values[col_ptr[i] + pos] += value;
+            }
+        }
+        let mut tt = phase.into_inner().unwrap();
+        tt[5] = t5.elapsed().as_secs_f64();
+        *self.last_phase.lock().unwrap() = tt;
+        crate::finite(values, "Schur contraction")
+
+    }
+
+    /// Serial reference: assemble directly into a sparse lower-triangle Schur
+    /// solver through its per-entry interface.
+    #[cfg(test)]
     pub(crate) fn assemble_blocks_sparse_into(
         &self,
         scaling: &PsdBlockDiagonal,
@@ -904,47 +1315,29 @@ impl SparseSchur {
                 return Err(Error::new("Schur scaling side mismatch"));
             }
         }
-        sparse.assemble(|mut panel| {
-            let cols = panel.range();
-            let mut work = GeneralRowWork::default();
-            for (block, w) in self.blocks.iter().zip(blocks) {
-                for q in 0..block.singletons.len() {
-                    let (j, b) = &block.singletons[q];
-                    let w_br = w.col_as_slice(b.row);
-                    let w_bc = w.col_as_slice(b.col);
-                    let b_val = 2.0 * b.value;
-                    panel.with_col(*j, |col| {
-                        for (i, a) in &block.singletons[q..] {
-                            let coeff = a.value * b_val;
-                            col[*i] +=
-                                coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
-                        }
-                    });
-                }
-                for (p, (j, entries)) in block.rows.iter().enumerate() {
-                    let j = *j;
-                    let above = block.singletons.partition_point(|(i, _)| *i < j);
-                    for (i, a) in &block.singletons[..above] {
-                        if cols.contains(i) {
-                            let value = entries.iter().map(|b| pair_contraction(a, b, w)).sum();
-                            panel.add_entry(j, *i, value)?;
-                        }
+        sparse.clear_values();
+        let mut work = GeneralRowWork::default();
+        for (block, w) in self.blocks.iter().zip(blocks) {
+            for q in 0..block.singletons.len() {
+                let (j, b) = &block.singletons[q];
+                let w_br = w.col_as_slice(b.row);
+                let w_bc = w.col_as_slice(b.col);
+                let b_val = 2.0 * b.value;
+                sparse.with_col(*j, |col| {
+                    for (i, a) in &block.singletons[q..] {
+                        let coeff = a.value * b_val;
+                        col[*i] += coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
                     }
-                    if !cols.contains(&j) {
-                        continue;
-                    }
-                    general_row_values(block, w, p, block.kernels[p], &mut work);
-                    panel.with_col(j, |col| {
-                        for (i, &value) in row_targets(block, p).zip(&work.vals) {
-                            if i >= j {
-                                col[i] += value;
-                            }
-                        }
-                    });
+                });
+            }
+            for (p, (j, _)) in block.rows.iter().enumerate() {
+                general_row_values(block, w, p, block.kernels[p], &mut work);
+                for (i, &value) in row_targets(block, p).zip(&work.vals) {
+                    sparse.add_entry(i, *j, value)?;
                 }
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     fn assemble_matrix_refs_into<'a, const LOWER_ONLY: bool>(
@@ -1132,6 +1525,59 @@ fn target_values(block: &Block, p: usize, m: impl Fn(usize, usize) -> f64, vals:
             })
             .fold(0.0, |acc, x| acc + x)
     }));
+}
+
+/// Pair contraction (F3) of general row `p` (Schur column `j`) against its
+/// `row_targets`, written straight into the scratch column for rows `>= j`
+/// and into `deferred` for singleton rows above it. Same loop bodies as
+/// `accumulate_general_pairs_dense`; the buffered `general_row_values` path
+/// measured twice as slow for the many small blocks.
+#[inline(always)]
+fn pair_row_into_column(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    col: &mut [f64],
+    deferred: &mut Vec<(usize, usize, f64)>,
+) {
+    let (j, aj) = (&block.rows[p].0, &block.rows[p].1);
+    let j = *j;
+    for (i, a) in &block.singletons {
+        let mut value = 0.0;
+        for b in aj {
+            let coefficient = a.value * b.value;
+            value += if b.row == b.col {
+                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
+            } else {
+                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                    + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+            };
+        }
+        if *i >= j {
+            col[*i] += value;
+        } else {
+            deferred.push((*i, j, value));
+        }
+    }
+    for (i, ai) in &block.rows[p..] {
+        let mut value = 0.0;
+        for a in ai {
+            for b in aj {
+                let coefficient = a.value * b.value;
+                let contraction = match (a.row == a.col, b.row == b.col) {
+                    (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
+                    (true, false) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)]),
+                    (false, true) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)]),
+                    (false, false) => {
+                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                            + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+                    }
+                };
+                value += contraction;
+            }
+        }
+        col[*i] += value;
+    }
 }
 
 /// Serial dense lower-triangle pair contraction of the general rows of a
@@ -1945,4 +2391,166 @@ mod lower_tests {
         }
     }
 
+    /// A side-10 block with singleton and general rows, a side-4 block, a
+    /// side-12 block, and scalar coordinates touching many rows.
+    fn split_assembly_fixture() -> (BlockPsdEquality, PsdBlockDiagonal) {
+        let m = 72;
+        let blocks = vec![10, 1, 1, 4, 1, 12, 1, 1, 1];
+        let widths: Vec<usize> = blocks.iter().map(|&n| n * (n + 1) / 2).collect();
+        let offsets: Vec<usize> = widths
+            .iter()
+            .scan(0, |acc, &w| {
+                let o = *acc;
+                *acc += w;
+                Some(o)
+            })
+            .collect();
+        let ncols: usize = widths.iter().sum();
+        let svec_of = |i: usize, j: usize| {
+            let (r, c) = if i <= j { (i, j) } else { (j, i) };
+            c * (c + 1) / 2 + r
+        };
+        let mut b_matrix = crate::SparseCoo {
+            shape: [m, ncols],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        let mut push = |r: usize, c: usize, v: f64| {
+            b_matrix.row.push(r);
+            b_matrix.col.push(c);
+            b_matrix.value.push(v);
+        };
+        for r in 0..m {
+            let v = |k: usize| 0.3 + ((r * 7 + k * 5) % 11) as f64 / 9.0;
+            // Large blocks: singletons on most rows, general rows on every third.
+            for (b, side) in [(0usize, 10usize), (5, 12)] {
+                if (r + b) % 4 == 3 {
+                    continue;
+                }
+                let (i, j) = (r % side, (r * 3 + 1 + b) % side);
+                if r % 3 == 0 || i == j {
+                    push(r, offsets[b] + svec_of(i, i), v(1));
+                    push(r, offsets[b] + svec_of(i, (i + 2) % side), -v(2));
+                    push(r, offsets[b] + svec_of((i + 5) % side, (i + 5) % side), v(3));
+                } else {
+                    push(r, offsets[b] + svec_of(i, j), v(4));
+                }
+            }
+            if r % 2 == 0 {
+                push(r, offsets[3] + svec_of(r % 4, (r / 2) % 4), v(5));
+            }
+            // Scalar coordinates: blocks 1, 2 touch most rows (dense columns).
+            for (b, period) in [(1usize, 1usize), (2, 2), (4, 5), (6, 7), (7, 3), (8, 11)] {
+                if r % period == 0 || (b <= 2 && r % 3 != 1) {
+                    push(r, offsets[b], v(b) - 0.6);
+                }
+            }
+        }
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.; m],
+            c: vec![0.; ncols],
+            scales: crate::expected_scales(&blocks, ncols).unwrap(),
+            blocks: blocks.clone(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let mut scaling = PsdBlockDiagonal::identity(&blocks).unwrap();
+        update_scaling(&mut scaling, 3);
+        (form, scaling)
+    }
+
+    #[test]
+    fn parallel_sparse_assembly_matches_dense_with_and_without_dense_columns() {
+        let (form, scaling) = split_assembly_fixture();
+        let m = form.b.len();
+        // Pair-loop reference: no block goes through `SmallPart`.
+        let pairs = SparseSchur::new_with_small_side(&form, 1).unwrap();
+        assert!(pairs.small.is_empty());
+        let mut reference_dense = Matrix::zeros(m, m);
+        pairs
+            .assemble_blocks_lower_parallel_into(&scaling, &mut reference_dense, 1)
+            .unwrap();
+        // Side 8: the side 10/12 blocks take the general-row and bucketed
+        // singleton kernels. Side 15: they go through the svec `SmallPart`.
+        for small_side in [8, 15] {
+            let kernel = SparseSchur::new_with_small_side(&form, small_side).unwrap();
+            let large = kernel.blocks.iter().any(|b| b.side > small_side && b.singletons.len() >= 32);
+            assert_eq!(large, small_side == 8);
+            assert_eq!(kernel.small.fast.iter().filter(|&&f| f).count() >= 2, small_side == 15);
+            let mut dense = Matrix::zeros(m, m);
+            kernel
+                .assemble_blocks_lower_parallel_into(&scaling, &mut dense, 1)
+                .unwrap();
+            for j in 0..m {
+                for i in j..m {
+                    let (a, e) = (dense[(i, j)], reference_dense[(i, j)]);
+                    assert!(
+                        (a - e).abs() <= 1e-12 * (1.0 + e.abs()),
+                        "small_side {small_side} dense ({i},{j}): {a} vs {e}"
+                    );
+                }
+            }
+            let nb = kernel.blocks.len();
+            for excluded in [vec![], vec![1usize, 2]] {
+                let mut exclude = vec![false; nb];
+                for &b in &excluded {
+                    exclude[b] = true;
+                }
+                let col_rows = kernel.row_cooccurrence_excluding(&exclude, None).unwrap();
+                let plan = kernel.sparse_plan(&exclude).unwrap();
+                let mut reference: Option<Vec<f64>> = None;
+                for threads in [1, 2, 5] {
+                    let mut solver =
+                        crate::schur_factor::SparseSchurSolver::try_new(m, &col_rows, MAX_SCHUR_BYTES, 1)
+                            .unwrap();
+                    let (col_ptr, row_idx, values) = solver.pattern_and_values_mut();
+                    values.fill(f64::NAN);
+                    kernel
+                        .assemble_sparse_parallel(&plan, &scaling, col_ptr, row_idx, values, threads)
+                        .unwrap();
+                    // Bitwise identical for every thread count.
+                    match &reference {
+                        None => reference = Some(values.to_vec()),
+                        Some(r) => assert!(
+                            r.iter().zip(values.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "threads={threads}"
+                        ),
+                    }
+                    // M_s + U U' equals the dense lower triangle.
+                    let mut full = Matrix::zeros(m, m);
+                    for j in 0..m {
+                        for t in col_ptr[j]..col_ptr[j + 1] {
+                            full[(row_idx[t], j)] = values[t];
+                        }
+                    }
+                    for &b in &excluded {
+                        let (rows, coef) = kernel.scalar_block_column(b).unwrap();
+                        let g = scaling.blocks()[b][(0, 0)];
+                        for (p, &i) in rows.iter().enumerate() {
+                            for (q, &j) in rows.iter().enumerate() {
+                                if i >= j {
+                                    full[(i, j)] += coef[p] * coef[q] * g * g;
+                                }
+                            }
+                        }
+                    }
+                    for j in 0..m {
+                        for i in j..m {
+                            let (a, e) = (full[(i, j)], dense[(i, j)]);
+                            assert!(
+                                (a - e).abs() <= 1e-12 * (1.0 + e.abs()),
+                                "excluded {excluded:?} t={threads} ({i},{j}): {a} vs {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Only scalar blocks can be split off.
+            let mut bad = vec![false; nb];
+            bad[0] = true;
+            assert!(kernel.sparse_plan(&bad).is_err());
+        }
+    }
 }
