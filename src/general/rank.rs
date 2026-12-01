@@ -2,7 +2,6 @@ use super::EqualityReduction;
 use crate::affine_rows::{self, RowComponent};
 use crate::hermitian_kkt::Coefficient;
 use crate::ipm::CscMatrix;
-use crate::schur::MAX_SCHUR_BYTES;
 use crate::{CanonicalProblem, Error, Result, linalg::Matrix};
 use std::time::Instant;
 
@@ -15,6 +14,8 @@ impl EqualityReduction {
         terms: &[Coefficient],
         started: Instant,
         seconds: f64,
+        max_bytes: usize,
+        threads: usize,
     ) -> Result<Option<Self>> {
         let mut kept = vec![true; self.zero_rows];
         let mut local_row = vec![0; self.zero_rows];
@@ -30,7 +31,7 @@ impl EqualityReduction {
             for (local, &row) in rows.iter().enumerate() {
                 local_row[row] = local;
             }
-            if self.well_conditioned_rows(&columns, &local_row, width) {
+            if self.well_conditioned_rows(&columns, &local_row, width, max_bytes, threads) {
                 continue;
             }
             // Count the transpose, its QR copy, and factorization workspace.
@@ -38,7 +39,9 @@ impl EqualityReduction {
                 .saturating_add(15)
                 .saturating_mul(width)
                 .saturating_mul(4 * size_of::<f64>());
-            if bytes > MAX_SCHUR_BYTES {
+            // The serial dense QR stays under the fixed guard: a larger one
+            // would cost far more than the generic fallback it is meant to avoid.
+            if bytes > crate::schur::MAX_SCHUR_BYTES {
                 return Err(Error::new(
                     "equality QR exceeds the 512 MiB allocation guard",
                 ));
@@ -122,12 +125,14 @@ impl EqualityReduction {
         columns: &[&[Coefficient]],
         local_row: &[usize],
         width: usize,
+        max_bytes: usize,
+        threads: usize,
     ) -> bool {
         const GRAM_SHIFT: f64 = 1e-8;
         if width
             .checked_mul(width)
             .and_then(|n| n.checked_mul(size_of::<f64>()))
-            .is_none_or(|bytes| bytes > MAX_SCHUR_BYTES)
+            .is_none_or(|bytes| bytes > max_bytes)
         {
             return false;
         }
@@ -153,7 +158,7 @@ impl EqualityReduction {
         for j in 0..width {
             gram[(j, j)] -= shift;
         }
-        crate::linalg::SpdFactor::from_checked_symmetric_owned(gram).is_ok()
+        crate::linalg::SpdFactor::from_checked_lower_owned_par(gram, threads).is_ok()
     }
 }
 

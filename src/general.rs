@@ -445,7 +445,14 @@ impl SolveRun<'_> {
                 self.charge_elapsed = true;
                 Ok((
                     true,
-                    reduction.reduce_rank(self.p, &terms, self.started, seconds)?,
+                    reduction.reduce_rank(
+                        self.p,
+                        &terms,
+                        self.started,
+                        seconds,
+                        self.block_schur_bytes,
+                        self.num_threads,
+                    )?,
                 ))
             }
         }
@@ -551,7 +558,14 @@ impl SolveRun<'_> {
             if !layout.overlapping_equalities {
                 return Ok(None);
             }
-            reduction.reduce_rank(self.p, &layout.f, self.started, cfg.time_limit)
+            reduction.reduce_rank(
+                self.p,
+                &layout.f,
+                self.started,
+                cfg.time_limit,
+                self.block_schur_bytes,
+                self.num_threads,
+            )
         })();
         let (reason, unsuccessful) = match ranked {
             Ok(ranked) => {
