@@ -41,6 +41,15 @@ pub(super) struct GramBlock {
     /// `A = v E_rr` when `r == c` and `A = v (E_rc + E_cr)` otherwise.
     ptr: Vec<usize>,
     ent: Vec<(usize, usize, f64)>,
+    /// Estimated one-core time (ns) of this kernel and of the per-row kernels.
+    cost_gram: f64,
+    cost_rows: f64,
+}
+
+/// Gram panel time relative to the per-row kernels on `workers` threads: the
+/// panels scale better (per-block timings on pw_P3_n at 16 threads).
+fn gram_scale(workers: usize) -> f64 {
+    1.0 - 0.4 * ((workers.max(1) - 1) as f64 / 7.0).min(1.0)
 }
 
 /// Which kernel assembles a block on dense storage.
@@ -77,11 +86,34 @@ impl GramBlock {
             ent.extend(entries.iter().map(|e| (e.row, e.col, e.value)));
             ptr.push(ent.len());
         }
+        let (cost_gram, cost_rows) = Self::costs(block);
         Self {
             side: block.side,
             rows: rows.into_iter().map(|(j, _)| j).collect(),
             ptr,
             ent,
+            cost_gram,
+            cost_rows,
+        }
+    }
+
+    /// Whether this kernel should assemble the block on `workers` threads.
+    pub(super) fn wanted(&self, workers: usize) -> bool {
+        match forced_choice() {
+            Some(choice) => choice == DenseChoice::Gram,
+            None => self.cost_gram * gram_scale(workers) < self.cost_rows,
+        }
+    }
+
+    /// Whether the Gram kernel can win at some thread count (`HF_ASM_KERNEL`
+    /// forces it either way).
+    pub(super) fn candidate(block: &Block) -> bool {
+        match forced_choice() {
+            Some(choice) => choice == DenseChoice::Gram,
+            None => {
+                let (gram, rows) = Self::costs(block);
+                gram * gram_scale(usize::MAX) < rows
+            }
         }
     }
 
@@ -90,10 +122,7 @@ impl GramBlock {
     /// about 30 GFlop/s (`R^2 t` flops), the per-row GEMM kernel costs about
     /// 1 ns per (target pair, target entry), and the pair kernel about 3 ns per
     /// coefficient pair.
-    pub(super) fn choose(block: &Block) -> DenseChoice {
-        if let Some(forced) = forced_choice() {
-            return forced;
-        }
+    fn costs(block: &Block) -> (f64, f64) {
         let side = block.side as f64;
         let t = side * (side + 1.0) / 2.0;
         let r = (block.rows.len() + block.singletons.len()) as f64;
@@ -114,11 +143,7 @@ impl GramBlock {
         } else {
             3.0 * pairs * mean * mean
         };
-        if gram < rows {
-            DenseChoice::Gram
-        } else {
-            DenseChoice::Rows
-        }
+        (gram, rows)
     }
 
     /// Lower Cholesky factor of `w`, row-major (`l[r * side + p] = L[r, p]`),
@@ -504,8 +529,9 @@ pub(super) struct SmallGram {
     panels: Vec<(usize, usize, usize)>,
 }
 
-/// Fixed number of column chunks of `SmallGram` (by equal estimated work).
-const SMALL_CHUNKS: usize = 96;
+/// Fixed number of column chunks of `SmallGram` (by equal estimated work);
+/// best of 16..192 on pj_P2 at 1 and 16 threads.
+const SMALL_CHUNKS: usize = 48;
 
 impl SmallGram {
     pub(super) fn is_empty(&self) -> bool {
@@ -527,11 +553,12 @@ impl SmallGram {
             }
         }
         let total: usize = cost.iter().sum();
+        let nchunks = SMALL_CHUNKS;
         let mut bounds = vec![0usize];
         let mut acc = 0usize;
         for (j, &c) in cost.iter().enumerate() {
             acc += c;
-            if bounds.len() < SMALL_CHUNKS && acc * SMALL_CHUNKS >= total * bounds.len() {
+            if bounds.len() < nchunks && acc * nchunks >= total * bounds.len() {
                 bounds.push(j + 1);
             }
         }
@@ -855,7 +882,13 @@ mod tests {
         kernel.gram = kernel
             .blocks
             .iter()
-            .map(|b| (b.side >= 2).then(|| GramBlock::new(b)))
+            .map(|b| {
+                (b.side >= 2).then(|| {
+                    let mut g = GramBlock::new(b);
+                    g.cost_gram = 0.0;
+                    g
+                })
+            })
             .collect();
         // Several panels per block, and both singleton and general rows.
         assert!(!kernel.small.gram.is_empty());

@@ -681,17 +681,18 @@ impl SparseSchur {
                 let taken = schur.diag.is_fast(b) || schur.small.fast.get(b).copied().unwrap_or(false);
                 (!taken
                     && block.side >= 2
-                    && gram::GramBlock::choose(block) == gram::DenseChoice::Gram)
+                    && gram::GramBlock::candidate(block))
                     .then(|| gram::GramBlock::new(block))
             })
             .collect();
         if crate::prof::on() {
-            let gram = schur.gram.iter().flatten().count();
+            let gram = schur.gram.iter().flatten().filter(|g| g.wanted(1)).count();
+            let gram16 = schur.gram.iter().flatten().filter(|g| g.wanted(16)).count();
             let psd = (0..schur.blocks.len())
                 .filter(|&b| schur.blocks[b].side >= 2 && !schur.small.fast.get(b).copied().unwrap_or(false))
                 .count();
             eprintln!(
-                "HF_PROF kernels gram={gram} rows={} small={}",
+                "HF_PROF kernels gram={gram} (at 16 threads {gram16}) rows={} small={}",
                 psd - gram,
                 schur.small.block_of.len()
             );
@@ -787,6 +788,7 @@ impl SparseSchur {
             let __gp = crate::prof::Guard(crate::prof::ASM_PSD, __t);
             let __pb = PrintBlock(index, block.side, block.rows.len(), block.singletons.len(), __t);
             if let Some(g) = self.gram.get(index).and_then(Option::as_ref)
+                && g.wanted(workers)
                 && g.assemble_lower(w, out, workers)
             {
                 continue;
