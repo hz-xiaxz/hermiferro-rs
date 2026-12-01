@@ -129,6 +129,8 @@ pub struct IpmSettings {
     pub iterative_refinement_stop_ratio: f64,
     pub input_sparse_dropzeros: bool,
     pub max_centrality_correctors: u32,
+    /// Step-length increase each Gondzio centrality corrector targets.
+    pub centrality_corrector_step: f64,
     pub candidate_check_tol: Option<f64>,
 }
 
@@ -185,6 +187,7 @@ impl Default for IpmSettings {
             iterative_refinement_stop_ratio: 5.0,
             input_sparse_dropzeros: false,
             max_centrality_correctors: 0,
+            centrality_corrector_step: 0.10,
             candidate_check_tol: None,
         }
     }
@@ -1330,11 +1333,12 @@ impl IpmSolver {
                 && mu > 0.0
                 && mu.is_finite()
             {
+                let gondzio_delta = self.settings.centrality_corrector_step;
                 let target_mu = (sigma * mu).max(1e-12 * mu);
                 let lo = 0.1 * target_mu;
                 let hi = 10.0 * target_mu;
                 for _ in 0..max_corr {
-                    let alpha_trial = (alpha + 0.10).min(1.0);
+                    let alpha_trial = (alpha + gondzio_delta).min(1.0);
                     let delta_a = alpha_trial - alpha;
                     if delta_a <= 1e-4 {
                         break;
