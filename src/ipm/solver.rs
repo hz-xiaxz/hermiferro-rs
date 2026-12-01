@@ -417,6 +417,24 @@ impl IpmInfo {
         self.solve_time = elapsed_secs;
     }
 
+    /// Distance from convergence: the largest of the gap and the primal and
+    /// dual residuals, each relative to its tolerance (`<= 1` on all three
+    /// is the convergence test without the kappa/tau check). Infinite when
+    /// any is not finite.
+    fn merit(&self, settings: &IpmSettings) -> f64 {
+        let gap = (self.gap_abs / settings.tol_gap_abs).min(self.gap_rel / settings.tol_gap_rel);
+        let parts = [
+            gap,
+            self.res_primal / settings.tol_feas,
+            self.res_dual / settings.tol_feas,
+        ];
+        if parts.iter().all(|x| x.is_finite()) {
+            parts.into_iter().fold(0.0, f64::max)
+        } else {
+            f64::INFINITY
+        }
+    }
+
     fn save_prev(&mut self, vars: &Variables, prev: &mut Variables) {
         self.prev_cost_primal = self.cost_primal;
         self.prev_cost_dual = self.cost_dual;
@@ -1066,6 +1084,11 @@ impl IpmSolver {
         let mut alpha = 0.0;
         let mut mu;
         let mut rejected_status: Option<IpmStatus> = None;
+        // Best iterate once within NEAR_MERIT of convergence; the solve
+        // stops after STALL_ITERS iterations without improving it.
+        let mut best: Option<(f64, u32)> = None;
+        let mut best_vars: Option<Variables> = None;
+        let mut no_improve = 0u32;
 
         // Symmetric-cone initialization at identity scaling.
         self.cones.set_identity_scaling();
@@ -1196,6 +1219,21 @@ impl IpmSolver {
                         .reset_to_prev(&mut self.variables, &self.prev_vars);
                 }
                 break;
+            }
+
+            let merit = self.info.merit(&self.settings);
+            if merit <= NEAR_MERIT && best.is_none_or(|(b, _)| merit < b) {
+                best = Some((merit, iter));
+                best_vars
+                    .get_or_insert_with(|| Variables::new(self.data.n, self.data.m))
+                    .copy_from(&self.variables);
+                no_improve = 0;
+            } else if best.is_some() {
+                no_improve += 1;
+                if no_improve >= STALL_ITERS {
+                    self.info.status = IpmStatus::InsufficientProgress;
+                    break;
+                }
             }
 
             let __t = Instant::now();
@@ -1366,6 +1404,34 @@ impl IpmSolver {
             self.info.iterations = iter;
         }
 
+        // An unconverged stop returns the best iterate near convergence when
+        // the final one is worse (later steps can lose accuracy there).
+        if (self.info.status.is_errored()
+            || matches!(
+                self.info.status,
+                IpmStatus::MaxIterations | IpmStatus::MaxTime
+            ))
+            && let (Some((best_merit, best_iter)), Some(vars)) = (best, best_vars.as_ref())
+            && !(self.info.merit(&self.settings) <= best_merit)
+        {
+            self.variables.copy_from(vars);
+            self.residuals.update(&self.variables, &self.data);
+            let iterations = self.info.iterations;
+            self.info.update(
+                &self.data,
+                &self.variables,
+                &self.residuals,
+                start.elapsed().as_secs_f64(),
+            );
+            self.info.mu = self.variables.calc_mu(&self.residuals, &self.cones);
+            self.info.iterations = iterations;
+            if self.settings.verbose {
+                eprintln!(
+                    "returning iterate {best_iter} (merit {best_merit:.2e}), the best near convergence"
+                );
+            }
+        }
+
         let terminal_status = self.info.status;
         self.info
             .post_process_almost(&self.residuals, &self.settings);
@@ -1392,6 +1458,12 @@ impl IpmSolver {
         crate::prof::summary();
     }
 }
+
+/// `IpmInfo::merit` below which the best iterate is kept.
+const NEAR_MERIT: f64 = 100.0;
+/// Iterations without improving the best iterate near convergence before
+/// the solve stops.
+const STALL_ITERS: u32 = 2;
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
