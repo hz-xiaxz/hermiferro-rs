@@ -203,6 +203,12 @@ impl SparseAnalysis {
     }
 }
 
+/// `HF_TREE=0` keeps colmat's sequential supernodal factor.
+fn tree_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_TREE").is_none_or(|v| v != "0"))
+}
+
 /// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
 pub(crate) struct SparseSchurSolver {
     eq: usize,
@@ -214,6 +220,8 @@ pub(crate) struct SparseSchurSolver {
     solve_scratch: Mutex<MemBuffer>,
     col_buf: Vec<f64>,
     factored: bool,
+    /// Tree-parallel numeric factor plan for the current thread count.
+    tree: Option<crate::schur_tree::TreePlan>,
 }
 
 impl SparseSchurSolver {
@@ -273,6 +281,7 @@ impl SparseSchurSolver {
             solve_scratch: Mutex::new(solve_scratch),
             col_buf: vec![0.0; eq],
             factored: false,
+            tree: None,
         })
     }
 
@@ -320,35 +329,48 @@ impl SparseSchurSolver {
     ) -> Result<std::result::Result<Vec<usize>, usize>> {
         self.factored = false;
         finite(&self.values, "sparse Schur matrix")?;
+        if threads > 1 && tree_enabled() {
+            if self.tree.as_ref().is_none_or(|t| t.threads != threads) {
+                self.tree =
+                    crate::schur_tree::TreePlan::new(&self.symbolic_a, &self.symbolic_llt, threads);
+            }
+        } else {
+            self.tree = None;
+        }
         let mat = SparseColMatRef::new(self.symbolic_a.as_ref(), &self.values);
         let symbolic = &self.symbolic_llt;
         let numeric = &mut self.numeric;
         let factor_scratch = &mut self.factor_scratch;
-        let outcome = colmat::team::with_team(threads.max(1), |par| {
-            let mut team_mem;
-            let stack = if threads <= 1 {
-                MemStack::new(factor_scratch)
-            } else {
-                let req =
-                    symbolic.factorize_numeric_llt_scratch::<f64>(par.shape(), Default::default());
-                team_mem = MemBuffer::try_new(req)
-                    .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
-                MemStack::new(&mut team_mem)
-            };
-            Ok::<_, Error>(
-                symbolic
-                    .factorize_numeric_llt::<f64>(
-                        numeric,
-                        mat,
-                        Side::Lower,
-                        Default::default(),
-                        par,
-                        stack,
-                        Default::default(),
-                    )
-                    .map(|_| ()),
-            )
-        })?;
+        let outcome = if let Some(tree) = &self.tree {
+            tree.factor(&self.values, numeric)
+                .map_err(|index| LltError::NonPositivePivot { index })
+        } else {
+            colmat::team::with_team(threads.max(1), |par| {
+                let mut team_mem;
+                let stack = if threads <= 1 {
+                    MemStack::new(factor_scratch)
+                } else {
+                    let req = symbolic
+                        .factorize_numeric_llt_scratch::<f64>(par.shape(), Default::default());
+                    team_mem = MemBuffer::try_new(req)
+                        .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
+                    MemStack::new(&mut team_mem)
+                };
+                Ok::<_, Error>(
+                    symbolic
+                        .factorize_numeric_llt::<f64>(
+                            numeric,
+                            mat,
+                            Side::Lower,
+                            Default::default(),
+                            par,
+                            stack,
+                            Default::default(),
+                        )
+                        .map(|_| ()),
+                )
+            })?
+        };
         let to_original = |p: usize| match self.symbolic_llt.perm() {
             Some(perm) => perm.arrays().0[p],
             None => p,
@@ -603,5 +625,99 @@ mod tests {
         sparse.add_diag(0, -1.0);
         assert!(sparse.factorize().is_err());
         assert!(sparse.solve_in_place(&mut rhs).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    /// Grid Laplacian plus random couplings: big enough for a supernodal factor.
+    fn grid(k: usize, shift: f64) -> (Vec<Vec<usize>>, Vec<Vec<f64>>) {
+        let n = k * k;
+        let mut state = 0x853c49e6748fea9bu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut cols: Vec<std::collections::BTreeMap<usize, f64>> = vec![Default::default(); n];
+        for i in 0..n {
+            let (x, y) = (i % k, i / k);
+            if x + 1 < k {
+                cols[i].insert(i + 1, -1.0);
+            }
+            if y + 1 < k {
+                cols[i].insert(i + k, -1.0);
+            }
+            for _ in 0..2 {
+                let j = (next() % n as u64) as usize;
+                if j > i {
+                    cols[i].insert(j, -0.5 * ((next() % 1000) as f64 / 1000.0));
+                }
+            }
+        }
+        let mut rowsum = vec![0.0; n];
+        for (i, c) in cols.iter().enumerate() {
+            for (&j, &v) in c {
+                rowsum[i] += v.abs();
+                rowsum[j] += v.abs();
+            }
+        }
+        let mut rows = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for (i, c) in cols.into_iter().enumerate() {
+            let mut r = vec![i];
+            let mut v = vec![rowsum[i] + shift];
+            for (j, x) in c {
+                r.push(j);
+                v.push(x);
+            }
+            rows.push(r);
+            vals.push(v);
+        }
+        (rows, vals)
+    }
+
+    fn load(s: &mut SparseSchurSolver, vals: &[Vec<f64>]) {
+        let (_, _, values) = s.pattern_and_values_mut();
+        let flat: Vec<f64> = vals.iter().flatten().copied().collect();
+        values.copy_from_slice(&flat);
+    }
+
+    #[test]
+    fn tree_factor_matches_colmat() {
+        let (rows, vals) = grid(60, 0.5);
+        let mut s = SparseSchurSolver::try_new(rows.len(), &rows, 1 << 30).unwrap();
+        assert!(matches!(
+            s.symbolic_llt.raw(),
+            SymbolicCholeskyRaw::Supernodal(_)
+        ));
+        load(&mut s, &vals);
+        assert!(s.factorize_checked(1, 0.0).unwrap().is_ok());
+        let reference = s.numeric.clone();
+        for threads in [2, 4, 16] {
+            load(&mut s, &vals);
+            assert!(s.factorize_checked(threads, 0.0).unwrap().is_ok());
+            assert!(s.tree.is_some());
+            let scale = reference.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+            let err = reference
+                .iter()
+                .zip(&s.numeric)
+                .fold(0.0f64, |a, (x, y)| a.max((x - y).abs()));
+            assert!(err <= 1e-12 * scale, "threads {threads}: max diff {err}");
+        }
+        // An indefinite matrix: both report the same pivot.
+        let (rows, mut vals) = grid(60, 0.5);
+        vals[1234][0] = -5.0;
+        load(&mut s, &vals);
+        let serial = s.factorize_checked(1, 0.0).unwrap();
+        assert!(serial.is_err());
+        for threads in [3, 16] {
+            load(&mut s, &vals);
+            assert_eq!(s.factorize_checked(threads, 0.0).unwrap(), serial);
+        }
+        let _ = rows;
     }
 }
