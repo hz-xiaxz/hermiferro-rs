@@ -1,5 +1,8 @@
 //! Exact Gram KKT elimination with implicit PSD scaling and a dense constraint system.
-//! The fast path requires disjoint nonempty equality supports, proving full row rank.
+//! Equality rows need nonempty supports. Disjoint supports prove full row rank;
+//! overlapping supports are rank-checked by the caller before solving (see
+//! `general::rank`), and the Schur factorization rejects any remaining defect.
+use crate::hermitian_kkt::Coefficient;
 use crate::ipm::{
     CompositeCone, ConeBlock, ConeSpec, CscMatrix, IpmSettings, KktSolver, LinearSolverInfo,
     ProblemData,
@@ -17,8 +20,10 @@ struct Layout {
     eq: usize,
     sides: Vec<usize>,
     d: Vec<f64>,
-    // F = E D^-1, in equality-row COO order.
+    // F = E D^-1, in column-major COO order.
     f: SparseCoo,
+    // Some cone coordinate appears in more than one equality row.
+    overlapping: bool,
 }
 impl Layout {
     fn new(a: &CscMatrix, cones: &[ConeSpec]) -> Result<Self> {
@@ -53,8 +58,9 @@ impl Layout {
             col: Vec::new(),
             value: Vec::new(),
         };
+        let mut overlapping = false;
         for (col, diagonal) in d.iter_mut().enumerate() {
-            let mut equality = None;
+            let first = f.row.len();
             for k in a.colptr[col]..a.colptr[col + 1] {
                 let row = a.rowval[k];
                 let value = a.nzval[k];
@@ -65,11 +71,7 @@ impl Layout {
                     continue;
                 }
                 if row < eq {
-                    if equality.replace(row).is_some() {
-                        return Err(Error::new(
-                            "block Schur requires disjoint equality supports",
-                        ));
-                    }
+                    overlapping |= f.row.len() != first;
                     counts[row] += 1;
                     f.row.push(row);
                     f.col.push(col);
@@ -94,7 +96,14 @@ impl Layout {
             *v /= d[col];
         }
         crate::finite(&f.value, "scaled block constraints")?;
-        Ok(Self { n, eq, sides, d, f })
+        Ok(Self {
+            n,
+            eq,
+            sides,
+            d,
+            f,
+            overlapping,
+        })
     }
     fn f_mul(&self, x: &[f64], out: &mut [f64]) {
         out.fill(0.);
@@ -112,6 +121,27 @@ impl Layout {
 
 pub(crate) fn eligible(a: &CscMatrix, b: &[f64], cones: &[ConeSpec]) -> bool {
     Layout::new(a, cones).is_ok_and(|l| b.len() == a.m && b[l.eq..].iter().all(|&v| v == 0.))
+}
+
+/// Column-ordered equality terms of an eligible layout whose rows share
+/// coordinates, for equality rank reduction. `None` for disjoint supports.
+pub(crate) fn overlapping_equality_terms(
+    a: &CscMatrix,
+    cones: &[ConeSpec],
+) -> Result<Option<Vec<Coefficient>>> {
+    let layout = Layout::new(a, cones)?;
+    if !layout.overlapping {
+        return Ok(None);
+    }
+    let f = &layout.f;
+    Ok(Some(
+        f.row
+            .iter()
+            .zip(&f.col)
+            .zip(&f.value)
+            .map(|((&row, &column), &value)| Coefficient { row, column, value })
+            .collect(),
+    ))
 }
 
 pub(crate) enum SchurStorage {
@@ -241,7 +271,10 @@ impl SchurBackend for BlockKktBackend {
             SchurStorage::Sparse(sparse) => sparse.invalidate(),
         }
         let mut block = 0;
+        // With identity scaling the Schur matrix is F F', which is diagonal
+        // only when no coordinate is shared by two equality rows.
         let check_identity = matches!(self.schur_storage, SchurStorage::Dense { .. })
+            && !self.layout.overlapping
             && self.layout.eq >= 32
             && self.identity_diag.iter().all(|&d| d.is_finite() && d > 0.0);
         let mut all_identity = check_identity;
@@ -372,6 +405,12 @@ fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
 #[cfg(test)]
 type BlockKkt = StructuredKkt<BlockKktBackend>;
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the real block-Schur factory fail on this thread (fallback tests).
+    pub(crate) static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn factory_with_options(
     data: &ProblemData,
     _cones: &CompositeCone,
@@ -379,6 +418,10 @@ pub(crate) fn factory_with_options(
     max_schur_bytes: usize,
     threads: usize,
 ) -> std::result::Result<Box<dyn KktSolver>, String> {
+    #[cfg(test)]
+    if FAIL_SETUP.with(std::cell::Cell::get) {
+        return Err("injected block Schur setup failure".into());
+    }
     let backend = BlockKktBackend::new_with_options(data, max_schur_bytes, threads)
         .map_err(|e| e.to_string())?;
     let solver = StructuredKkt::new(backend).map_err(|e| e.to_string())?;
@@ -576,9 +619,138 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_rhs_overlapping_supports() {
+        // Rows share PSD and diagonal coordinates within and across blocks.
+        check_solves(
+            &[
+                ConeSpec::Zero(3),
+                ConeSpec::RealPsd(2),
+                ConeSpec::Nonnegative(2),
+            ],
+            vec![
+                vec![1.2, 0.5, -0.7, 0.9, 0.],
+                vec![0.4, 2.1, 0., -1.3, 0.8],
+                vec![0., -0.6, 1.5, 0., 0.8],
+            ],
+            vec![0.3, 2.7, 1.4, 0.8, 3.2],
+            vec![vec![2.0, 0.6, 0.6, 1.3], vec![0.7], vec![1.8]],
+        );
+        check_solves(
+            &[
+                ConeSpec::Zero(3),
+                ConeSpec::RealPsd(2),
+                ConeSpec::RealPsd(2),
+            ],
+            vec![
+                vec![1., 0.3, -2., 0.5, 0., 0.],
+                vec![1., -0.8, 0., 0.5, 1.7, 0.4],
+                vec![0., 0., 0.6, 0.5, -1.1, 0.4],
+            ],
+            vec![0.4, 1.1, 2.3, 0.7, 3.1, 1.8],
+            vec![vec![1.4, -0.35, -0.35, 2.2], vec![2.3, 0.8, 0.8, 1.1]],
+        );
+    }
+
+    #[test]
+    fn overlapping_layout_skips_identity_shortcut_and_matches_sparse_schur() {
+        // 40 rows (above the identity shortcut threshold) over 20 PSD blocks
+        // of order 2 and 40 diagonal coordinates. Row pairs share a PSD and a
+        // diagonal coordinate, so F F' is not diagonal at the identity scaling,
+        // while the row co-occurrence stays sparse.
+        let num_blocks = 20;
+        let eq = 2 * num_blocks;
+        let psd_width = 3 * num_blocks;
+        let n = psd_width + eq;
+        let mut cones = vec![ConeSpec::Zero(eq)];
+        cones.extend(std::iter::repeat_n(ConeSpec::RealPsd(2), num_blocks));
+        cones.push(ConeSpec::Nonnegative(eq));
+        let mut e = vec![vec![0.0; n]; eq];
+        for b in 0..num_blocks {
+            let next = (b + 1) % num_blocks;
+            e[2 * b][3 * b] = 1.0 + 0.1 * b as f64;
+            e[2 * b][3 * b + 1] = 0.5;
+            e[2 * b][psd_width + 2 * b] = 0.9;
+            e[2 * b + 1][3 * b] = -0.7;
+            e[2 * b + 1][3 * next + 2] = 0.8;
+            e[2 * b + 1][psd_width + 2 * b] = 0.4;
+            e[2 * b + 1][psd_width + 2 * b + 1] = 1.1;
+        }
+        let d: Vec<f64> = (0..n).map(|j| 0.5 + 0.03 * j as f64).collect();
+        let a = selector(&e, &d);
+        let settings = IpmSettings::default();
+        let data = ProblemData::new(&vec![0.1; n], &a, &vec![0.0; eq + n], &cones, &settings);
+        assert!(Layout::new(&data.a, &data.cones).unwrap().overlapping);
+        let mut comp = CompositeCone::new(&cones, true);
+        comp.set_identity_scaling();
+        let dense_backend = BlockKktBackend::new_with_options(&data, MAX_SCHUR_BYTES, 1).unwrap();
+        assert!(matches!(
+            dense_backend.schur_storage,
+            SchurStorage::Dense { .. }
+        ));
+        let mut dense = BlockKkt::new(dense_backend).unwrap();
+        let guard = crate::schur::required_bytes(eq).unwrap() / 2;
+        let sparse_backend = BlockKktBackend::new_with_options(&data, guard, 1).unwrap();
+        assert!(matches!(
+            sparse_backend.schur_storage,
+            SchurStorage::Sparse(_)
+        ));
+        let mut sparse = BlockKkt::new(sparse_backend).unwrap();
+        let rhs: Vec<f64> = (0..n + eq + n)
+            .map(|i| ((i * 13 % 23) as f64 - 11.0) / 7.0)
+            .collect();
+        for generation in 0..2 {
+            if generation == 1 {
+                let mut s_vec = vec![0.0; eq + n];
+                let mut z_vec = vec![0.0; eq + n];
+                for b in 0..num_blocks {
+                    let off = eq + 3 * b;
+                    s_vec[off..off + 3].copy_from_slice(&[1.5 + 0.05 * b as f64, 0.2, 2.0]);
+                    z_vec[off..off + 3].copy_from_slice(&[0.8, -0.15, 1.3 + 0.04 * b as f64]);
+                }
+                for k in 0..eq {
+                    s_vec[eq + psd_width + k] = 1.0 + 0.05 * k as f64;
+                    z_vec[eq + psd_width + k] = 2.0 - 0.02 * k as f64;
+                }
+                assert!(comp.update_scaling(&s_vec, &z_vec));
+            }
+            assert!(dense.update(&comp, &settings));
+            assert!(sparse.update(&comp, &settings));
+            assert!(!dense.backend.identity_active);
+            dense.set_rhs(&rhs[..n], &rhs[n..]);
+            sparse.set_rhs(&rhs[..n], &rhs[n..]);
+            let (mut xd, mut zd) = (vec![0.0; n], vec![0.0; eq + n]);
+            let (mut xs, mut zs) = (vec![0.0; n], vec![0.0; eq + n]);
+            assert!(dense.solve(Some(&mut xd), Some(&mut zd), &settings));
+            assert!(sparse.solve(Some(&mut xs), Some(&mut zs), &settings));
+            for (&a, &b) in xs.iter().chain(&zs).zip(xd.iter().chain(&zd)) {
+                assert!((a - b).abs() < 1e-10 * (1.0 + b.abs()));
+            }
+            assert_real_kkt_residual(&data, &mut comp, &rhs, &xd, &zd);
+            // The assembled Schur matrix is the original F H F' contraction.
+            let SchurStorage::Dense {
+                factor: Some(factor),
+                ..
+            } = &dense.backend.schur_storage
+            else {
+                panic!("expected a dense factor");
+            };
+            let l = factor.lower();
+            let reference = original_schur(&dense);
+            for j in 0..eq {
+                for i in j..eq {
+                    let llt: f64 = (0..=j).map(|k| l[(i, k)] * l[(j, k)]).sum();
+                    let want = reference[(i, j)];
+                    assert!((llt - want).abs() < 1e-10 * (1.0 + want.abs()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_or_rank_deficient_layouts() {
         let cones = [ConeSpec::Zero(2), ConeSpec::Nonnegative(2)];
-        assert!(Layout::new(&selector(&[vec![1., 0.], vec![2., 1.]], &[1., 1.]), &cones).is_err());
+        let shared = Layout::new(&selector(&[vec![1., 0.], vec![2., 1.]], &[1., 1.]), &cones);
+        assert!(shared.unwrap().overlapping);
         assert!(Layout::new(&selector(&[vec![1., 1.], vec![0., 0.]], &[1., 1.]), &cones).is_err());
         let scalar = [ConeSpec::Nonnegative(2)];
         for d in [[0., 1.], [-1., 1.], [f64::NAN, 1.], [f64::INFINITY, 1.]] {

@@ -324,6 +324,7 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
         started,
         requested_tolerance: tol,
         native_schur_requested: native_schur,
+        charge_elapsed: false,
         block_schur_bytes: settings
             .block_schur_bytes
             .unwrap_or(crate::schur::MAX_SCHUR_BYTES),
@@ -334,22 +335,76 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
     if native_schur {
         return run.solve_hermitian(&reduction, &cones, cfg);
     }
-    let backend =
-        if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
-            KktBackend::RealSchur
-        } else {
-            KktBackend::Generic
-        };
-    if backend == KktBackend::Generic
-        && p.hermitian_blocks.is_empty()
+    let mut real_schur_fallback = None;
+    let mut unsuccessful = None;
+    if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
+        match run.real_schur_rank(&reduction, &cones, cfg.time_limit) {
+            Ok((overlapping, ranked)) => {
+                let mut schur_cones = cones.clone();
+                if let Some(ranked) = &ranked {
+                    schur_cones[0] = ConeSpec::Zero(ranked.zero_rows);
+                }
+                let attempt = run.attempt(
+                    ranked.as_ref().unwrap_or(&reduction),
+                    &schur_cones,
+                    cfg.clone(),
+                    KktBackend::RealSchur,
+                    false,
+                );
+                // Disjoint supports prove full row rank. Overlapping rows passed
+                // only a numerical rank test, so a Schur solve that breaks down
+                // may still be rescued by the generic solver.
+                if !overlapping
+                    || run.iterations >= cfg.max_iter
+                    || run.started.elapsed().as_secs_f64() >= cfg.time_limit
+                {
+                    return attempt;
+                }
+                match attempt {
+                    Ok(out) if !real_schur_broke_down(&out) => return Ok(out),
+                    Ok(out) => {
+                        real_schur_fallback = Some(native_failure(&out));
+                        unsuccessful = Some(out);
+                    }
+                    Err(error) => real_schur_fallback = Some(error.to_string()),
+                }
+                if let Err(error) = check_generic_real_allocation(&cones) {
+                    if let Some(mut out) = unsuccessful {
+                        out.diagnostics.push(error.to_string());
+                        return Ok(out);
+                    }
+                    let reason = real_schur_fallback.unwrap_or_default();
+                    return Err(Error::new(format!(
+                        "Real block-Schur failed ({reason}). {error}"
+                    )));
+                }
+            }
+            Err(error) => real_schur_fallback = Some(error.to_string()),
+        }
+    }
+    let out = if p.hermitian_blocks.is_empty()
         && p.blocks
             .iter()
             .enumerate()
             .any(|(i, &block)| !soc[i] && block > 1)
     {
-        return run.solve_real_psd(&reduction, &cones, cfg);
-    }
-    run.attempt(&reduction, &cones, cfg, backend, false)
+        run.solve_real_psd(&reduction, &cones, cfg)?
+    } else {
+        run.attempt(&reduction, &cones, cfg, KktBackend::Generic, false)?
+    };
+    Ok(match real_schur_fallback {
+        Some(reason) => run.merge_fallback(out, unsuccessful, "Real", &reason),
+        None => out,
+    })
+}
+
+/// A real block-Schur result that the generic solver may improve on. Limits
+/// and near-optimal statuses keep the Schur candidate.
+fn real_schur_broke_down(out: &GeneralSolution) -> bool {
+    matches!(
+        out.status.as_str(),
+        "numerical_error" | "insufficient_progress" | "unsolved"
+    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -371,6 +426,9 @@ struct SolveRun<'a> {
     started: Instant,
     requested_tolerance: f64,
     native_schur_requested: bool,
+    // Charge time already spent (e.g. equality rank reduction) to the time
+    // limit of every later IPM attempt.
+    charge_elapsed: bool,
     block_schur_bytes: usize,
     num_threads: usize,
     iterations: u32,
@@ -378,6 +436,73 @@ struct SolveRun<'a> {
 }
 
 impl SolveRun<'_> {
+    /// Rows of an eligible real Gram model that share coordinates need not be
+    /// independent. Remove verified dependent rows before the Schur solve.
+    /// Returns whether rows overlap, and the reduction without dependent rows
+    /// when any were removed.
+    fn real_schur_rank(
+        &mut self,
+        reduction: &EqualityReduction,
+        cones: &[ConeSpec],
+        seconds: f64,
+    ) -> Result<(bool, Option<EqualityReduction>)> {
+        match crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)? {
+            None => Ok((false, None)),
+            Some(terms) => {
+                self.charge_elapsed = true;
+                Ok((
+                    true,
+                    reduction.reduce_rank(
+                        self.p,
+                        &terms,
+                        self.started,
+                        seconds,
+                        self.block_schur_bytes,
+                        self.num_threads,
+                    )?,
+                ))
+            }
+        }
+    }
+
+    /// Combines a generic fallback result with the unsuccessful block-Schur
+    /// candidate, keeping the candidate when its original residuals are smaller.
+    fn merge_fallback(
+        &self,
+        mut out: GeneralSolution,
+        unsuccessful: Option<GeneralSolution>,
+        label: &str,
+        reason: &str,
+    ) -> GeneralSolution {
+        if out.status != "solved"
+            && !out.solution_kind.ends_with("_certificate")
+            && let Some(mut native) = unsuccessful
+        {
+            let native_err = solution_max_error(&native);
+            let fallback_err = solution_max_error(&out);
+            if native_err < fallback_err {
+                native.iterations = self.iterations as usize;
+                native.optimizer_seconds = self.optimizer_seconds;
+                native.seconds = self.started.elapsed().as_secs_f64();
+                native.diagnostics.push(format!(
+                    "Retained {label} block-Schur candidate (max residual {native_err:e}) over generic QDLDL fallback ({}, max residual {fallback_err:e})",
+                    out.status
+                ));
+                return native;
+            }
+            out.diagnostics
+                .push(format!("{label} block-Schur fallback ({reason})"));
+            out.diagnostics.extend(native.diagnostics);
+            return out;
+        }
+        out.diagnostics
+            .push(format!("{label} block-Schur fallback ({reason})"));
+        if let Some(unsuccessful) = unsuccessful {
+            out.diagnostics.extend(unsuccessful.diagnostics);
+        }
+        out
+    }
+
     fn solve_real_psd(
         &mut self,
         reduction: &EqualityReduction,
@@ -437,11 +562,15 @@ impl SolveRun<'_> {
                 return Err(Error::new("Hermitian Schur requires zero cone offsets"));
             }
             let layout = crate::hermitian_kkt::Layout::new(&reduction.a, cones)?;
+            if !layout.overlapping_equalities {
+                return Ok(None);
+            }
             reduction.reduce_rank(
                 self.p,
-                &layout,
+                &layout.f,
                 self.started,
                 cfg.time_limit,
+                self.block_schur_bytes,
                 self.num_threads,
             )
         })();
@@ -487,34 +616,8 @@ impl SolveRun<'_> {
                 "Hermitian block-Schur unavailable ({reason}). {error}"
             )));
         }
-        let mut out = self.attempt(reduction, cones, cfg, KktBackend::Generic, false)?;
-        if out.status != "solved"
-            && !out.solution_kind.ends_with("_certificate")
-            && let Some(mut native) = unsuccessful
-        {
-            let native_err = solution_max_error(&native);
-            let fallback_err = solution_max_error(&out);
-            if native_err < fallback_err {
-                native.iterations = self.iterations as usize;
-                native.optimizer_seconds = self.optimizer_seconds;
-                native.seconds = self.started.elapsed().as_secs_f64();
-                native.diagnostics.push(format!(
-                    "Retained Hermitian block-Schur candidate (max residual {native_err:e}) over generic QDLDL fallback ({}, max residual {fallback_err:e})",
-                    out.status
-                ));
-                return Ok(native);
-            }
-            out.diagnostics
-                .push(format!("Hermitian block-Schur fallback ({reason})"));
-            out.diagnostics.extend(native.diagnostics);
-            return Ok(out);
-        }
-        out.diagnostics
-            .push(format!("Hermitian block-Schur fallback ({reason})"));
-        if let Some(unsuccessful) = unsuccessful {
-            out.diagnostics.extend(unsuccessful.diagnostics);
-        }
-        Ok(out)
+        let out = self.attempt(reduction, cones, cfg, KktBackend::Generic, false)?;
+        Ok(self.merge_fallback(out, unsuccessful, "Hermitian", &reason))
     }
 
     fn attempt(
@@ -529,7 +632,8 @@ impl SolveRun<'_> {
         let optimizer_tolerance = cfg.tol_feas;
         let started = self.started;
         cfg.max_iter -= self.iterations;
-        let enforce_wall_time = self.native_schur_requested || real_psd_retry;
+        let enforce_wall_time =
+            self.native_schur_requested || real_psd_retry || self.charge_elapsed;
         if enforce_wall_time {
             cfg.time_limit -= started.elapsed().as_secs_f64();
             if cfg.time_limit <= 0.0 {
@@ -927,6 +1031,24 @@ fn check_generic_hermitian_allocation(cones: &[ConeSpec]) -> Result<()> {
     Ok(())
 }
 
+fn check_generic_real_allocation(cones: &[ConeSpec]) -> Result<()> {
+    // Same packed-Hessian bound as the Hermitian guard, for real PSD blocks.
+    let bytes = cones.iter().try_fold(0_usize, |total, cone| {
+        if let ConeSpec::RealPsd(side) = *cone {
+            let packed = crate::psd_width(crate::psd_width(side).ok()?).ok()?;
+            total.checked_add(packed.checked_mul(size_of::<f64>())?)
+        } else {
+            Some(total)
+        }
+    });
+    if bytes.is_none_or(|bytes| bytes > crate::schur::MAX_SCHUR_BYTES) {
+        return Err(Error::new(
+            "Generic QDLDL fallback would exceed the 512 MiB allocation guard for the packed real PSD Hessian",
+        ));
+    }
+    Ok(())
+}
+
 fn native_failure(out: &GeneralSolution) -> String {
     let mut reason = format!(
         "native solve returned {} (upstream {}, {} iterations, {:.6} optimizer seconds)",
@@ -978,6 +1100,115 @@ fn candidate_errors_description(out: &GeneralSolution) -> String {
     format!(
         ", original residuals [primal affine {primal:e}, dual affine {dual:e}, gap {gap:e}, complementarity {complementarity:e}, primal cone {primal_cone:e}, dual cone {dual_cone:e}]"
     )
+}
+
+#[cfg(test)]
+mod real_schur_fallback_tests {
+    use super::*;
+    use crate::SparseCoo;
+
+    // Gram model in cone coordinates over blocks [3, 2, -2] (s = x).
+    fn gram_model(equalities: &[(&[(usize, f64)], f64)]) -> CanonicalProblem {
+        let c = vec![1., 0.3, 1., 0., 0., 1., 1., -0.2, 1., 1., 0.5];
+        let (eq, n) = (equalities.len(), c.len());
+        let mut b: Vec<_> = equalities.iter().map(|(_, rhs)| *rhs).collect();
+        b.extend(std::iter::repeat_n(0., n));
+        let mut a = SparseCoo {
+            shape: [eq + n, n],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        let selector = (0..n).map(|j| (eq + j, j, -1.));
+        let terms = equalities
+            .iter()
+            .enumerate()
+            .flat_map(|(row, (terms, _))| terms.iter().map(move |&(col, value)| (row, col, value)));
+        for (row, col, value) in terms.chain(selector) {
+            a.row.push(row);
+            a.col.push(col);
+            a.value.push(value);
+        }
+        CanonicalProblem {
+            a,
+            b,
+            c,
+            blocks: vec![3, 2, -2],
+            hermitian_blocks: Vec::new(),
+            soc_blocks: Vec::new(),
+            zero_rows: eq,
+            objective_offset: 0.,
+            source_objective_sign: 1,
+            original_document: serde_json::Value::Null,
+        }
+    }
+
+    fn solve_with_injected_failure(p: &CanonicalProblem) -> Result<GeneralSolution> {
+        crate::block_kkt::FAIL_SETUP.with(|fail| fail.set(true));
+        let result = solve(p, &GeneralSettings::default());
+        crate::block_kkt::FAIL_SETUP.with(|fail| fail.set(false));
+        result
+    }
+
+    #[test]
+    fn failed_overlapping_real_schur_falls_back_to_qdldl() {
+        let overlapping: [(&[(usize, f64)], f64); 3] = [
+            (&[(0, 1.), (6, 1.), (9, 1.)], 2.),
+            (&[(0, 1.), (2, 1.), (8, 1.)], 3.),
+            (&[(1, 1.), (9, 1.), (10, -1.)], 0.4),
+        ];
+        let p = gram_model(&overlapping);
+        let normal = solve(&p, &GeneralSettings::default()).unwrap();
+        assert_eq!(normal.kkt_backend, "block-schur");
+        let out = solve_with_injected_failure(&p).unwrap();
+        assert_eq!(out.kkt_backend, "qdldl");
+        assert_eq!(out.status, "solved", "{out:?}");
+        assert!(
+            out.diagnostics.iter().any(
+                |d| d.starts_with("Real block-Schur fallback (IPM setup: injected block Schur")
+            ),
+            "{:?}",
+            out.diagnostics
+        );
+        let (a, b) = (
+            out.primal_objective.unwrap(),
+            normal.primal_objective.unwrap(),
+        );
+        assert!((a - b).abs() < 1e-7 * (1. + b.abs()));
+
+        // Disjoint supports prove full rank and keep the Schur error.
+        let disjoint: [(&[(usize, f64)], f64); 2] =
+            [(&[(0, 1.), (6, 1.)], 2.), (&[(2, 1.), (8, 1.)], 3.)];
+        assert!(solve_with_injected_failure(&gram_model(&disjoint)).is_err());
+    }
+
+    #[test]
+    fn real_schur_keeps_limits_and_near_optimal_statuses() {
+        let status = |status: &str| GeneralSolution {
+            status: status.into(),
+            ..solve(&gram_model(&[]), &GeneralSettings::default()).unwrap()
+        };
+        for broken in ["numerical_error", "insufficient_progress", "unsolved"] {
+            assert!(real_schur_broke_down(&status(broken)));
+        }
+        for kept in [
+            "solved",
+            "almost_solved",
+            "validation_failed",
+            "time_limit",
+            "iteration_limit",
+            "primal_infeasible",
+        ] {
+            assert!(!real_schur_broke_down(&status(kept)));
+        }
+    }
+
+    #[test]
+    fn generic_real_fallback_checks_packed_hessian_size() {
+        assert!(check_generic_real_allocation(&[ConeSpec::RealPsd(76)]).is_ok());
+        assert!(check_generic_real_allocation(&[ConeSpec::RealPsd(319)]).is_err());
+        assert!(check_generic_real_allocation(&[ConeSpec::RealPsd(usize::MAX)]).is_err());
+    }
 }
 
 #[cfg(test)]

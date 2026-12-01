@@ -103,12 +103,6 @@ impl Layout {
         let mut counts = vec![0usize; eq];
         let mut f = Vec::new();
         let mut overlapping_equalities = false;
-        let allow_overlap = blocks.iter().all(|block| {
-            matches!(
-                block.kind,
-                BlockKind::Hermitian(_) | BlockKind::SecondOrder(_)
-            )
-        });
         for (column, diagonal) in d.iter_mut().enumerate() {
             let first = f.len();
             for k in a.colptr[column]..a.colptr[column + 1] {
@@ -121,14 +115,7 @@ impl Layout {
                     continue;
                 }
                 if row < eq {
-                    if f.len() != first {
-                        if !allow_overlap {
-                            return Err(Error::new(
-                                "Hermitian Schur requires disjoint equality supports",
-                            ));
-                        }
-                        overlapping_equalities = true;
-                    }
+                    overlapping_equalities |= f.len() != first;
                     counts[row] += 1;
                     f.push(Coefficient { row, column, value });
                 } else if row == eq + column && *diagonal == 0.0 && value < 0.0 {
@@ -1513,6 +1500,21 @@ impl Scaling {
                 BlockScaling::Soc(soc) => (!soc.rows.is_empty()).then(|| soc.rows.clone()),
                 BlockScaling::Orthant { .. } => None,
             })
+            .chain(self.blocks.iter().flat_map(|block| {
+                match block {
+                    // An orthant coordinate shared by several rows couples them.
+                    BlockScaling::Orthant { support, .. } => support
+                        .chunk_by(|a, b| a.column == b.column)
+                        .filter(|terms| terms.len() > 1)
+                        .map(|terms| {
+                            let mut rows: Vec<_> = terms.iter().map(|term| term.row).collect();
+                            rows.sort_unstable();
+                            rows
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }))
             .collect();
         lower_cooccurrence_from_blocks(
             layout.eq,
@@ -1664,11 +1666,23 @@ impl Scaling {
         match block {
             BlockScaling::Psd(psd) => psd.add_to_schur(work, target),
             BlockScaling::Orthant { support, scaling } => {
-                for term in support {
-                    target.add_diag(
-                        term.row,
-                        term.value * scaling[term.column - spec.range.start] * term.value,
-                    );
+                for terms in support.chunk_by(|a, b| a.column == b.column) {
+                    let h = scaling[terms[0].column - spec.range.start];
+                    if let [term] = terms {
+                        target.add_diag(term.row, term.value * h * term.value);
+                        continue;
+                    }
+                    // Rows sharing this coordinate couple through h F_ic F_jc.
+                    for (p, source) in terms.iter().enumerate() {
+                        for (q, other) in terms.iter().enumerate().skip(p) {
+                            let low = source.row.min(other.row);
+                            let high = source.row.max(other.row);
+                            // A repeated row is one diagonal entry visited twice.
+                            let pairs = if q != p && low == high { 2.0 } else { 1.0 };
+                            let value = pairs * h * source.value * other.value;
+                            target.with_col(low, |column| column[high] += value);
+                        }
+                    }
                 }
             }
             BlockScaling::Soc(soc) => soc.add_to_schur(target),
@@ -2603,7 +2617,8 @@ mod tests {
             ConeSpec::HermitianPsd(2),
             ConeSpec::Nonnegative(1),
         ];
-        assert!(!eligible(&selector(&overlap, &d_mixed), &[0.0; 7], &mixed));
+        // Shared coordinates are allowed in every block kind.
+        assert!(eligible(&selector(&overlap, &d_mixed), &[0.0; 7], &mixed));
         let empty_support = [vec![1., 0., 0., 0.], vec![0.; 4]];
         assert!(!eligible(&selector(&empty_support, &d), &[0.0; 6], &types));
     }
@@ -2842,5 +2857,106 @@ mod tests {
         assert_close(&zs, &zd, 1e-11);
         assert_close(&xp, &xd, 1e-12);
         assert_close(&zp, &zd, 1e-12);
+    }
+
+    #[test]
+    fn overlapping_real_hermitian_and_orthant_rows_match_reference_dense_and_sparse() {
+        use ConeSpec::{HermitianPsd, Nonnegative, RealPsd, Zero};
+        // Four rows share each Hermitian and each real PSD block, including
+        // one common coordinate, and neighbouring rows share an orthant
+        // coordinate, so every block kind has shared coordinates while the
+        // row co-occurrence stays sparse.
+        let eq = 40;
+        let groups = eq / 4;
+        let (real_start, orthant_start) = (4 * groups, 7 * groups);
+        let n = orthant_start + eq;
+        let mut types = vec![Zero(eq)];
+        types.extend(std::iter::repeat_n(HermitianPsd(2), groups));
+        types.extend(std::iter::repeat_n(RealPsd(2), groups));
+        types.push(Nonnegative(eq));
+        let mut e = vec![vec![0.0; n]; eq];
+        for (i, row) in e.iter_mut().enumerate() {
+            let (group, local) = (i / 4, i % 4);
+            row[4 * group + local] = 1.0 + 0.05 * i as f64;
+            if local != 0 {
+                row[4 * group] = 0.3;
+            }
+            row[real_start + 3 * group + local % 3] = -0.6;
+            row[orthant_start + i] = 1.3;
+            row[orthant_start + (i + 1) % eq] = -0.4;
+        }
+        let d: Vec<f64> = (0..n).map(|j| 0.6 + 0.02 * j as f64).collect();
+        let a = selector(&e, &d);
+        let b = vec![0.0; eq + n];
+        let settings = IpmSettings::default();
+        assert!(eligible(&a, &b, &types));
+        let data = ProblemData::new(&vec![0.2; n], &a, &b, &types, &settings);
+        let mut cones = CompositeCone::new(&types, true);
+        let mut s = vec![0.0; eq + n];
+        let mut z = vec![0.0; eq + n];
+        for g in 0..groups {
+            let h = eq + 4 * g;
+            s[h..h + 4].copy_from_slice(&[2.0, 0.3, -0.2, 1.5 + 0.1 * g as f64]);
+            z[h..h + 4].copy_from_slice(&[1.2, -0.1, 0.4, 2.2]);
+            let r = eq + real_start + 3 * g;
+            s[r..r + 3].copy_from_slice(&[1.8, 0.2, 1.1]);
+            z[r..r + 3].copy_from_slice(&[0.9 + 0.05 * g as f64, -0.3, 1.6]);
+        }
+        for k in 0..eq {
+            s[eq + orthant_start + k] = 1.0 + 0.05 * k as f64;
+            z[eq + orthant_start + k] = 2.0 - 0.02 * k as f64;
+        }
+        assert!(cones.update_scaling(&s, &z));
+
+        let mut dense = new_solver(&data).unwrap();
+        assert!(dense.backend.layout.overlapping_equalities);
+        assert!(dense.update(&cones, &settings));
+        let f: Vec<Vec<f64>> = e
+            .iter()
+            .map(|row| row.iter().zip(&d).map(|(&v, d)| v / d).collect())
+            .collect();
+        assert_schur_matches_reference(&dense.backend.layout, &mut dense.backend.scaling, &f);
+
+        let dense_bytes = crate::schur::required_bytes(eq).unwrap();
+        let sparse_backend =
+            HermitianKktBackend::new_with_options(&data, dense_bytes / 2, 1).unwrap();
+        assert!(matches!(
+            sparse_backend.schur_storage,
+            HermitianSchurStorage::Sparse(_)
+        ));
+        let mut sparse = HermitianKkt::new(sparse_backend).unwrap();
+        let parallel_backend =
+            HermitianKktBackend::new_with_options(&data, MAX_SCHUR_BYTES, 4).unwrap();
+        let mut parallel = HermitianKkt::new(parallel_backend).unwrap();
+        assert!(sparse.update(&cones, &settings));
+        assert!(parallel.update(&cones, &settings));
+
+        let rhs: Vec<f64> = (0..2 * n + eq)
+            .map(|i| ((i * 11 % 19) as f64 - 9.0) / 5.0)
+            .collect();
+        let mut solutions = Vec::new();
+        for solver in [&mut dense, &mut sparse, &mut parallel] {
+            solver.set_rhs(&rhs[..n], &rhs[n..]);
+            let mut x = vec![0.0; n];
+            let mut dual = vec![0.0; n + eq];
+            assert!(solver.solve(Some(&mut x), Some(&mut dual), &settings));
+            solutions.push((x, dual));
+        }
+        for (x, dual) in &solutions[1..] {
+            assert_close(x, &solutions[0].0, 1e-10);
+            assert_close(dual, &solutions[0].1, 1e-10);
+        }
+        let (x, dual) = &solutions[0];
+        let (y, v) = dual.split_at(eq);
+        let hv = reference_h(&dense.backend.layout, &dense.backend.scaling, v);
+        let mut actual = vec![0.0; rhs.len()];
+        for j in 0..n {
+            actual[j] = e.iter().zip(y).map(|(row, &y)| row[j] * y).sum::<f64>() - d[j] * v[j];
+            actual[n + eq + j] = -d[j] * x[j] - hv[j];
+        }
+        for (i, row) in e.iter().enumerate() {
+            actual[n + i] = row.iter().zip(x).map(|(v, x)| v * x).sum();
+        }
+        assert_close(&actual, &rhs, 5e-11);
     }
 }
