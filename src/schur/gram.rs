@@ -20,6 +20,15 @@ use colmat::{Accum, MatMut, MatRef, Par};
 /// Local columns per GEMM panel.
 const PANEL: usize = 48;
 
+/// Blocks of at least this side form `X` by GEMM (`form_gemm`).
+const GEMM_FORM_SIDE: usize = 16;
+
+/// `HF_GRAM_FORM=entries` keeps the entry-wise formation for every side.
+fn form_gemm_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HF_GRAM_FORM").as_deref() != Ok("entries"))
+}
+
 /// Formation runs on several threads above this many multiply-adds.
 const FORM_PARALLEL_WORK: usize = 1 << 20;
 
@@ -76,8 +85,11 @@ impl GramBlock {
         }
     }
 
-    /// Estimated cost of the Gram kernel and of the per-row kernels, in
-    /// scattered multiply-adds (`GEMM_FLOP_COST` per GEMM multiply-add).
+    /// Picks the cheaper kernel by estimated time in ns on one core, fitted to
+    /// per-block timings on pw_P3_n (AMD EPYC 7742): the Gram panels run at
+    /// about 30 GFlop/s (`R^2 t` flops), the per-row GEMM kernel costs about
+    /// 1 ns per (target pair, target entry), and the pair kernel about 3 ns per
+    /// coefficient pair.
     pub(super) fn choose(block: &Block) -> DenseChoice {
         if let Some(forced) = forced_choice() {
             return forced;
@@ -88,15 +100,17 @@ impl GramBlock {
         let nnz = (block.rows.iter().map(|(_, e)| e.len()).sum::<usize>()
             + block.singletons.len()) as f64;
         let pairs = r * (r + 1.0) / 2.0;
-        // Formation is about two multiply-adds per entry and svec slot, vectorized.
-        let gram = super::GEMM_FLOP_COST * pairs * t + pairs + nnz * t + side * side * side;
-        // Per-row kernels: every pair of rows reads the source row's entries
-        // against the target's (pairs) or the target's entries in W A_j W (GEMM).
         let mean = nnz / r.max(1.0);
+        let touched = side.min(2.0 * mean);
+        let form = if block.side >= GEMM_FORM_SIDE {
+            r * 0.03 * side * side * touched
+        } else {
+            nnz * t
+        };
+        let gram = 0.03 * r * r * t + pairs + form + 2000.0 * (r / PANEL as f64).ceil();
         let rows = if block.dense_kernel == super::RowKernel::Gemm {
             let general = block.rows.len() as f64;
-            general * (super::GEMM_FLOP_COST * 0.5 * side * side * side + 2.0 * mean * side)
-                + pairs * mean
+            general * 0.03 * side * side * touched + pairs * mean
         } else {
             3.0 * pairs * mean * mean
         };
@@ -135,6 +149,10 @@ impl GramBlock {
 
     /// Rows `q0..q0 + x.len() / t` of `X` into `x` (row-major, `t` columns).
     fn form(&self, l: &[f64], q0: usize, x: &mut [f64]) {
+        if self.side >= GEMM_FORM_SIDE && form_gemm_on() {
+            self.form_gemm(l, q0, x);
+            return;
+        }
         let n = self.side;
         let t = n * (n + 1) / 2;
         for (dq, xq) in x.chunks_exact_mut(t).enumerate() {
@@ -172,6 +190,71 @@ impl GramBlock {
                 let base = pp * (pp + 1) / 2;
                 for dst in &mut xq[base..base + pp] {
                     *dst *= std::f64::consts::SQRT_2;
+                }
+            }
+        }
+    }
+
+    /// `form` by GEMM: `B = L' (A L)` restricted to the touched indices `T`
+    /// of the row, `(A L)[a, :] = sum over entries at a of v L[other, :]`.
+    fn form_gemm(&self, l: &[f64], q0: usize, x: &mut [f64]) {
+        let n = self.side;
+        let t = n * (n + 1) / 2;
+        let mut slot = vec![usize::MAX; n];
+        let mut touched: Vec<usize> = Vec::with_capacity(n);
+        let mut lt: Vec<f64> = Vec::new();
+        let mut mt: Vec<f64> = Vec::new();
+        let mut b = vec![0.0; n * n];
+        for (dq, xq) in x.chunks_exact_mut(t).enumerate() {
+            let q = q0 + dq;
+            let entries = &self.ent[self.ptr[q]..self.ptr[q + 1]];
+            for &(r, c, _) in entries {
+                for a in [r, c] {
+                    if slot[a] == usize::MAX {
+                        slot[a] = touched.len();
+                        touched.push(a);
+                    }
+                }
+            }
+            let k = touched.len();
+            // Row-major |T| x n: L[T, :] and (A L)[T, :].
+            lt.clear();
+            for &a in &touched {
+                lt.extend_from_slice(&l[a * n..(a + 1) * n]);
+            }
+            mt.clear();
+            mt.resize(k * n, 0.0);
+            for &(r, c, v) in entries {
+                let (sr, sc) = (slot[r], slot[c]);
+                for (dst, &src) in mt[sr * n..(sr + 1) * n].iter_mut().zip(&l[c * n..(c + 1) * n]) {
+                    *dst += v * src;
+                }
+                if r != c {
+                    for (dst, &src) in mt[sc * n..(sc + 1) * n].iter_mut().zip(&l[r * n..(r + 1) * n]) {
+                        *dst += v * src;
+                    }
+                }
+            }
+            for &a in &touched {
+                slot[a] = usize::MAX;
+            }
+            touched.clear();
+            colmat::linalg::matmul::triangular::matmul(
+                MatMut::from_column_major_slice_mut(&mut b, n, n),
+                colmat::linalg::matmul::triangular::BlockStructure::TriangularUpper,
+                Accum::Replace,
+                MatRef::from_row_major_slice(&lt[..k * n], k, n).transpose(),
+                colmat::linalg::matmul::triangular::BlockStructure::Rectangular,
+                MatRef::from_row_major_slice(&mt[..k * n], k, n),
+                colmat::linalg::matmul::triangular::BlockStructure::Rectangular,
+                1.0,
+                Par::Seq,
+            );
+            for pp in 0..n {
+                let base = pp * (pp + 1) / 2;
+                let col = &b[pp * n..pp * n + pp + 1];
+                for (p, (dst, &v)) in xq[base..=base + pp].iter_mut().zip(col).enumerate() {
+                    *dst = if p == pp { v } else { std::f64::consts::SQRT_2 * v };
                 }
             }
         }
@@ -241,18 +324,19 @@ impl GramBlock {
             let width = cols.len();
             let height = r - j0;
             buf.resize(height * width, 0.0);
+            // C' (width x height) = X[j0..j0 + width, :] X[j0.., :]': this
+            // orientation measured about 1.5x faster at 16 threads.
             colmat::linalg::matmul::matmul(
-                MatMut::from_column_major_slice_mut(&mut buf[..height * width], height, width),
+                MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
                 Accum::Replace,
-                MatRef::from_row_major_slice(&x[j0 * t..], height, t),
-                MatRef::from_row_major_slice(&x[j0 * t..(j0 + width) * t], width, t).transpose(),
+                MatRef::from_row_major_slice(&x[j0 * t..(j0 + width) * t], width, t),
+                MatRef::from_row_major_slice(&x[j0 * t..], height, t).transpose(),
                 1.0,
                 Par::Seq,
             );
             for (jj, col) in cols.iter_mut().enumerate() {
-                let c = &buf[jj * height..(jj + 1) * height];
-                for (ii, &value) in c.iter().enumerate().skip(jj) {
-                    col[rows[j0 + ii]] += value;
+                for ii in jj..height {
+                    col[rows[j0 + ii]] += buf[jj + ii * width];
                 }
             }
         };
@@ -406,11 +490,12 @@ impl SmallGram {
                 let xk = &x[self.xptr[k]..self.xptr[k + 1]];
                 let (height, width) = (b.rows.len() - p0, p1 - p0);
                 buf.resize(height * width, 0.0);
+                // C' (width x height), as in `GramBlock::assemble_lower`.
                 colmat::linalg::matmul::matmul(
-                    MatMut::from_column_major_slice_mut(&mut buf[..height * width], height, width),
+                    MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
                     Accum::Replace,
-                    MatRef::from_row_major_slice(&xk[p0 * t..], height, t),
-                    MatRef::from_row_major_slice(&xk[p0 * t..p1 * t], width, t).transpose(),
+                    MatRef::from_row_major_slice(&xk[p0 * t..p1 * t], width, t),
+                    MatRef::from_row_major_slice(&xk[p0 * t..], height, t).transpose(),
                     1.0,
                     Par::Seq,
                 );
@@ -421,9 +506,8 @@ impl SmallGram {
                         .try_as_col_major_mut()
                         .unwrap()
                         .as_slice_mut();
-                    let cbuf = &buf[jj * height..(jj + 1) * height];
-                    for (ii, &value) in cbuf.iter().enumerate().skip(jj) {
-                        col[b.rows[p0 + ii]] += value;
+                    for ii in jj..height {
+                        col[b.rows[p0 + ii]] += buf[jj + ii * width];
                     }
                 }
             }
@@ -475,7 +559,7 @@ mod tests {
     /// blocks of side 3, 5 and 8 (`SmallPart`), with general rows, off-diagonal
     /// singletons, and rows on several blocks.
     fn fixture(m: usize) -> (BlockPsdEquality, Vec<usize>) {
-        let blocks = vec![9usize, 12, 1, 3, 5, 8];
+        let blocks = vec![9usize, 12, 1, 3, 5, 8, 17];
         let widths: Vec<usize> = blocks.iter().map(|&n| n * (n + 1) / 2).collect();
         let offsets: Vec<usize> = widths
             .iter()
@@ -567,7 +651,7 @@ mod tests {
 
     #[test]
     fn gram_blocks_match_reference_and_every_thread_count() {
-        let m = 330;
+        let m = 400;
         let (form, blocks) = fixture(m);
         let mut kernel = SparseSchur::new(&form).unwrap();
         kernel.gram = kernel
@@ -628,3 +712,4 @@ impl Drop for PrintGram {
         }
     }
 }
+

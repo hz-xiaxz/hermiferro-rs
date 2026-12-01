@@ -656,6 +656,17 @@ impl SparseSchur {
                     .then(|| gram::GramBlock::new(block))
             })
             .collect();
+        if crate::prof::on() {
+            let gram = schur.gram.iter().flatten().count();
+            let psd = (0..schur.blocks.len())
+                .filter(|&b| schur.blocks[b].side >= 2 && !schur.small.fast.get(b).copied().unwrap_or(false))
+                .count();
+            eprintln!(
+                "HF_PROF kernels gram={gram} rows={} small={}",
+                psd - gram,
+                schur.small.block_of.len()
+            );
+        }
         Ok(schur)
     }
     /// Allocate and assemble the full symmetric Schur matrix under `max_bytes`.
