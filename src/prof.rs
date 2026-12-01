@@ -1,12 +1,26 @@
 //! Local-only HF_PROF timers (not for upstream).
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub const NAMES: [&str; 17] = [
-    "assemble", "factor", "schur_solve", "kkt_solve", "kkt_update", "cone_scaling",
-    "step_len", "residuals", "rhs", "iter_total", "apply_scaling", "f_mul", "asm_diag", "asm_small", "asm_psd",
-    "n_schur_solves", "n_kkt_solves",
+    "assemble",
+    "factor",
+    "schur_solve",
+    "kkt_solve",
+    "kkt_update",
+    "cone_scaling",
+    "step_len",
+    "residuals",
+    "rhs",
+    "iter_total",
+    "apply_scaling",
+    "f_mul",
+    "asm_diag",
+    "asm_small",
+    "asm_psd",
+    "n_schur_solves",
+    "n_kkt_solves",
 ];
 pub const ASSEMBLE: usize = 0;
 pub const FACTOR: usize = 1;
@@ -45,7 +59,11 @@ pub fn count(i: usize) {
     }
 }
 fn fmt(i: usize, v: u64) -> String {
-    if i >= N_SCHUR { format!("{}={}", NAMES[i], v) } else { format!("{}={:.4}", NAMES[i], v as f64 * 1e-9) }
+    if i >= N_SCHUR {
+        format!("{}={}", NAMES[i], v)
+    } else {
+        format!("{}={:.4}", NAMES[i], v as f64 * 1e-9)
+    }
 }
 /// Print and reset the per-iteration accumulators.
 pub fn flush(iter: u32) {
@@ -68,7 +86,10 @@ pub fn summary() {
     let mut s = "HF_PROF total".to_string();
     for i in 0..NN {
         s.push(' ');
-        s.push_str(&fmt(i, TOT[i].load(Ordering::Relaxed) + ACC[i].load(Ordering::Relaxed)));
+        s.push_str(&fmt(
+            i,
+            TOT[i].load(Ordering::Relaxed) + ACC[i].load(Ordering::Relaxed),
+        ));
     }
     eprintln!("{s}");
 }
@@ -79,7 +100,10 @@ pub fn start() {
 }
 pub fn mark(label: &str) {
     if on() {
-        eprintln!("HF_PROF mark {label} t={:.3}", T0.get_or_init(Instant::now).elapsed().as_secs_f64());
+        eprintln!(
+            "HF_PROF mark {label} t={:.3}",
+            T0.get_or_init(Instant::now).elapsed().as_secs_f64()
+        );
     }
 }
 

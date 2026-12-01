@@ -168,7 +168,10 @@ impl SplitSchur {
                 Ok(small) => small,
                 Err(breakdown) => vec![breakdown],
             };
-            let detected: Vec<usize> = detected.into_iter().filter(|&p| !self.pins_set[p]).collect();
+            let detected: Vec<usize> = detected
+                .into_iter()
+                .filter(|&p| !self.pins_set[p])
+                .collect();
             if detected.is_empty() {
                 if !self.sparse.is_factored() {
                     return Err(Error::new("split Schur pivot breakdown on a pinned row"));

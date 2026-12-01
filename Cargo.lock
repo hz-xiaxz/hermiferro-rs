@@ -323,6 +323,7 @@ version = "0.1.2"
 dependencies = [
  "colmat",
  "num-complex",
+ "rayon",
  "serde",
  "serde_json",
 ]

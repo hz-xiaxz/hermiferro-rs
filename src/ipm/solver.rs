@@ -1249,8 +1249,7 @@ impl IpmSolver {
                 .cones
                 .update_scaling(&self.variables.s, &self.variables.z);
             crate::prof::add(crate::prof::CONE_SCALING, __t);
-            if !__ok
-            {
+            if !__ok {
                 self.info.status = IpmStatus::NumericalError;
                 break;
             }
@@ -1285,7 +1284,9 @@ impl IpmSolver {
                     StepDirection::Affine,
                 );
                 crate::prof::add(crate::prof::STEP_LEN, __t);
-                if crate::prof::on() { eprintln!("HF_PROF it={} alpha_aff={:.4}", iter, alpha); }
+                if crate::prof::on() {
+                    eprintln!("HF_PROF it={} alpha_aff={:.4}", iter, alpha);
+                }
                 let one_minus_alpha = 1.0 - alpha;
                 sigma = one_minus_alpha * one_minus_alpha * one_minus_alpha;
                 let m_scale = if iter > 1 { 1.0 } else { alpha };

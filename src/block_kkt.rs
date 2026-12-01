@@ -21,6 +21,11 @@ struct Layout {
     d: Vec<f64>,
     // F = E D^-1, in column-major COO order.
     f: SparseCoo,
+    // The same F in compressed row and column form for the threaded products,
+    // and the worker pool they run on (built on the first threaded product).
+    f_csr: Compressed,
+    f_csc: Compressed,
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
     // Some cone coordinate appears in more than one equality row.
     overlapping: bool,
 }
@@ -95,30 +100,153 @@ impl Layout {
             *v /= d[col];
         }
         crate::finite(&f.value, "scaled block constraints")?;
+        let f_csc = Compressed::from_grouped(n, &f.col, &f.row, &f.value);
+        let f_csr = Compressed::from_coo(eq, &f.row, &f.col, &f.value);
         Ok(Self {
             n,
             eq,
             sides,
             d,
             f,
+            f_csr,
+            f_csc,
+            pool: std::sync::OnceLock::new(),
             overlapping,
         })
     }
-    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+    /// `out = F x`. Each row sums its terms in the column-major COO order, so
+    /// the result is bitwise identical to the serial COO loop for every
+    /// thread count.
+    fn f_mul(&self, x: &[f64], out: &mut [f64], threads: usize) {
         let __t = std::time::Instant::now();
         let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        out.fill(0.);
-        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
-            out[row] += v * x[col];
+        self.f_csr.mul(x, out, self.pool(threads));
+    }
+    /// `out = F' y`, in the same per-column order as the serial COO loop.
+    fn ft_mul(&self, y: &[f64], out: &mut [f64], threads: usize) {
+        let __t = std::time::Instant::now();
+        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
+        self.f_csc.mul(y, out, self.pool(threads));
+    }
+    /// The persistent pool for `threads` workers, if more than one and it
+    /// could be built; the products run serially otherwise.
+    fn pool(&self, threads: usize) -> Option<&rayon::ThreadPool> {
+        self.pool
+            .get_or_init(|| {
+                (threads > 1)
+                    .then(|| {
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .ok()
+                    })
+                    .flatten()
+            })
+            .as_ref()
+    }
+}
+
+/// A sparse matrix compressed along its output dimension: `out[k]` is the sum
+/// of `value[p] * x[index[p]]` over `p` in `ptr[k]..ptr[k + 1]`, in stored order.
+struct Compressed {
+    ptr: Vec<usize>,
+    index: Vec<usize>,
+    value: Vec<f64>,
+}
+
+impl Compressed {
+    /// Products below this many terms per thread run on fewer threads.
+    const MIN_TERMS_PER_THREAD: usize = 1 << 15;
+
+    /// From triplets already grouped by nondecreasing `outer` (COO column order).
+    fn from_grouped(len: usize, outer: &[usize], inner: &[usize], value: &[f64]) -> Self {
+        let mut ptr = vec![0usize; len + 1];
+        for &k in outer {
+            ptr[k + 1] += 1;
+        }
+        for k in 0..len {
+            ptr[k + 1] += ptr[k];
+        }
+        debug_assert!(outer.windows(2).all(|w| w[0] <= w[1]));
+        Self {
+            ptr,
+            index: inner.to_vec(),
+            value: value.to_vec(),
         }
     }
-    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
-        let __t = std::time::Instant::now();
-        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        out.fill(0.);
-        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
-            out[col] += v * y[row];
+
+    /// Stable counting sort by `outer`: terms of one output keep their triplet order.
+    fn from_coo(len: usize, outer: &[usize], inner: &[usize], value: &[f64]) -> Self {
+        let mut ptr = vec![0usize; len + 1];
+        for &k in outer {
+            ptr[k + 1] += 1;
         }
+        for k in 0..len {
+            ptr[k + 1] += ptr[k];
+        }
+        let mut next = ptr[..len].to_vec();
+        let mut index = vec![0usize; inner.len()];
+        let mut vals = vec![0.0; inner.len()];
+        for ((&k, &i), &v) in outer.iter().zip(inner).zip(value) {
+            let p = next[k];
+            next[k] += 1;
+            index[p] = i;
+            vals[p] = v;
+        }
+        Self {
+            ptr,
+            index,
+            value: vals,
+        }
+    }
+
+    fn mul_range(&self, first: usize, x: &[f64], out: &mut [f64]) {
+        for (k, o) in out.iter_mut().enumerate() {
+            let (lo, hi) = (self.ptr[first + k], self.ptr[first + k + 1]);
+            let mut acc = 0.0;
+            for (&i, &v) in self.index[lo..hi].iter().zip(&self.value[lo..hi]) {
+                acc += v * x[i];
+            }
+            *o = acc;
+        }
+    }
+
+    fn mul(&self, x: &[f64], out: &mut [f64], pool: Option<&rayon::ThreadPool>) {
+        let len = out.len();
+        let terms = self.index.len();
+        let Some(pool) = pool else {
+            self.mul_range(0, x, out);
+            return;
+        };
+        let workers = pool
+            .current_num_threads()
+            .min(terms / Self::MIN_TERMS_PER_THREAD)
+            .max(1);
+        if workers <= 1 || len < 2 * workers {
+            self.mul_range(0, x, out);
+            return;
+        }
+        // Contiguous output ranges with about equal numbers of terms.
+        pool.scope(|scope| {
+            let mut rest = out;
+            let mut first = 0usize;
+            for w in 1..=workers {
+                let end = if w == workers {
+                    len
+                } else {
+                    let target = terms * w / workers;
+                    self.ptr.partition_point(|&p| p < target).clamp(first, len)
+                };
+                let (chunk, tail) = rest.split_at_mut(end - first);
+                rest = tail;
+                let start = first;
+                first = end;
+                if chunk.is_empty() {
+                    continue;
+                }
+                scope.spawn(move |_| self.mul_range(start, x, chunk));
+            }
+        });
     }
 }
 
@@ -222,46 +350,72 @@ fn schur_log() -> bool {
 /// kernel work of `SparseSchur::sparse_plan`. Calibrated on three bootstrap
 /// SDPs (m = 3845..10121) at 1 and 16 threads.
 mod cost {
-    /// Dense Cholesky.
-    const DENSE_RATE: f64 = 37e9;
-    /// Supernodal sparse Cholesky and multi-RHS solves.
-    const SPARSE_RATE: f64 = 25e9;
-    /// Single right-hand-side triangular solves (memory bound).
-    const SOLVE_RATE: f64 = 2e9;
-    /// Schur solves per refresh: about four KKT solves with refinement.
-    const SOLVES: f64 = 9.0;
-    /// Assembly work units per second.
+    //! Per-refresh time model for the storage choice. Rates refitted on
+    //! 2026-12-01 to per-refresh `HF_PROF` times of pw_P2_n, pj_P2 and pw_P3_n
+    //! at 1 and 16 threads (Intel Xeon w9-3595X, 16 pinned cores), with the
+    //! Gram kernels (`schur::gram`) on both storages. Near ties are machine
+    //! dependent: pw_P2_n at 16 threads is a tie there but 15% faster dense on
+    //! an AMD EPYC 7742.
+
+    /// Dense Cholesky, one thread (measured 51-53 GFlop/s; 375-670 at 16).
+    const DENSE_RATE: f64 = 50e9;
+    const DENSE_PER_THREAD: f64 = 0.5;
+    /// Supernodal sparse Cholesky, one thread (42-50; 92-146 at 16).
+    const SPARSE_RATE: f64 = 45e9;
+    const SPARSE_PER_THREAD: f64 = 0.13;
+    /// Single right-hand-side triangular solves, which do not speed up with
+    /// threads: dense `2 m^2` flops per solve at 3.0-3.7 GFlop/s, sparse
+    /// `4 nnz(L)` at 6.4-9.
+    const DENSE_SOLVE_RATE: f64 = 3.5e9;
+    const SPARSE_SOLVE_RATE: f64 = 6.5e9;
+    /// Schur solves per refresh (measured 5-10 with refinement).
+    const SOLVES: f64 = 8.0;
+    /// Assembly work units (`SparsePlan::work`, the per-row and column
+    /// kernels) per second.
     const ASM_RATE: f64 = 0.7e9;
     /// Column-at-a-time sparse assembly versus the dense path, one thread.
     const SPARSE_ASM_PENALTY: f64 = 1.25;
+    /// Gram parts (`SparseSchur::gram_ns`, one-core ns): speedup per added
+    /// thread (measured 3-6x at 16 threads), and their cost when the panels
+    /// are scattered into sparse columns relative to dense ones.
+    const GRAM_PER_THREAD: f64 = 0.25;
+    const SPARSE_GRAM_PENALTY: f64 = 1.2;
+
+    fn gram(gram_ns: f64, threads: usize) -> f64 {
+        gram_ns * 1e-9 / speedup(GRAM_PER_THREAD, threads)
+    }
 
     fn speedup(per_thread: f64, threads: usize) -> f64 {
         1.0 + per_thread * (threads.max(1) - 1) as f64
     }
 
-    pub(super) fn dense(m: usize, asm_work: f64, threads: usize) -> f64 {
+    pub(super) fn dense(m: usize, asm_work: f64, gram_ns: f64, threads: usize) -> f64 {
         let m = m as f64;
-        asm_work / (ASM_RATE * speedup(0.2, threads))
-            + m * m * m / 3.0 / (DENSE_RATE * speedup(0.4, threads))
-            + SOLVES * 2.0 * m * m / SOLVE_RATE
+        gram(gram_ns, threads)
+            + asm_work / (ASM_RATE * speedup(0.2, threads))
+            + m * m * m / 3.0 / (DENSE_RATE * speedup(DENSE_PER_THREAD, threads))
+            + SOLVES * 2.0 * m * m / DENSE_SOLVE_RATE
     }
 
     /// `flops` and `nnz_l` of the sparse factor, `k` split-off columns.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse(
         m: usize,
         asm_work: f64,
+        gram_ns: f64,
         flops: f64,
         nnz_l: f64,
         k: usize,
         threads: usize,
     ) -> f64 {
         let (m, k) = (m as f64, k as f64);
-        let rate = SPARSE_RATE * speedup(0.18, threads);
-        SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
+        let rate = SPARSE_RATE * speedup(SPARSE_PER_THREAD, threads);
+        SPARSE_GRAM_PENALTY * gram(gram_ns, threads)
+            + SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
             + flops / rate
             + 4.0 * k * nnz_l / rate
             + 2.0 * m * k * k / rate
-            + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SOLVE_RATE
+            + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SPARSE_SOLVE_RATE
     }
 }
 
@@ -305,11 +459,16 @@ fn select_sparse(
     let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
     let plan0 = assembler.sparse_plan(&[]).ok()?;
     let asm_work = plan0.work;
+    let gram_ns = if plan0.gram { assembler.gram_ns() } else { 0.0 };
     if schur_log() {
-        eprintln!("HF_SCHUR assembly work {asm_work:.3e}, deferred entries {}", plan0.deferred);
+        eprintln!(
+            "HF_SCHUR m={eq} assembly work {asm_work:.3e}, Gram parts {:.4}s one core, deferred entries {}",
+            gram_ns * 1e-9,
+            plan0.deferred
+        );
     }
     drop(plan0);
-    let dense_cost = cost::dense(eq, asm_work, threads);
+    let dense_cost = cost::dense(eq, asm_work, gram_ns, threads);
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
     let mut worse = 0;
@@ -331,6 +490,7 @@ fn select_sparse(
         let predicted = cost::sparse(
             eq,
             asm_work,
+            gram_ns,
             analysis.factor_flops(),
             analysis.solve_nnz(),
             k,
@@ -377,7 +537,11 @@ fn select_sparse(
     for &(b, _) in &scalars[..k] {
         exclude[b] = true;
         let (rows, coef) = assembler.scalar_block_column(b)?;
-        dense.push(DenseColumn { block: b, rows, coef });
+        dense.push(DenseColumn {
+            block: b,
+            rows,
+            coef,
+        });
     }
     let w_bytes = eq.saturating_mul(k).saturating_mul(size_of::<f64>());
     let solver =
@@ -501,11 +665,11 @@ impl SchurBackend for BlockKktBackend {
     }
 
     fn f_mul(&self, x: &[f64], out: &mut [f64]) {
-        self.layout.f_mul(x, out);
+        self.layout.f_mul(x, out, self.threads);
     }
 
     fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
-        self.layout.ft_mul(y, out);
+        self.layout.ft_mul(y, out, self.threads);
     }
 
     fn use_affine_slack_recovery(&self) -> bool {
@@ -618,25 +782,29 @@ impl SchurBackend for BlockKktBackend {
                 let threads = self.threads;
                 let __t0 = std::time::Instant::now();
                 let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
-                self.assembler.assemble_sparse_parallel(
+                // A failed assembly (a Gram kernel's scaling block without a
+                // Cholesky factor) takes the same dense fallback as a failed
+                // factorization.
+                let assembled = self.assembler.assemble_sparse_parallel(
                     &st.plan,
                     &self.scaling,
                     col_ptr,
                     row_idx,
                     values,
                     threads,
-                )?;
+                );
                 crate::prof::add(crate::prof::ASSEMBLE, __t0);
                 let __t1 = std::time::Instant::now();
                 let blocks = self.scaling.blocks();
-                let factored = st.split.factorize(|b| blocks[b][(0, 0)], threads, schur_log());
+                let factored = assembled
+                    .and_then(|()| st.split.factorize(|b| blocks[b][(0, 0)], threads, schur_log()));
                 crate::prof::add(crate::prof::FACTOR, __t1);
                 if schur_log() {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
                     eprintln!(
-                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3}",
-                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5]
+                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3}",
+                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6]
                     );
                     eprintln!(
                         "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} probe {:.1e} {}",
@@ -674,8 +842,11 @@ impl SchurBackend for BlockKktBackend {
                     st.fallbacks += 1;
                     let __t0 = std::time::Instant::now();
                     let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                    self.assembler
-                        .assemble_blocks_lower_parallel_into(&self.scaling, schur, threads)?;
+                    self.assembler.assemble_blocks_lower_parallel_into(
+                        &self.scaling,
+                        schur,
+                        threads,
+                    )?;
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     let schur = st.fallback.take().expect("assembled Schur buffer");
@@ -1680,8 +1851,16 @@ mod tests {
         // Rows eq-2 and eq-1 keep only dense coordinates, with independent coefficients.
         for c in 0..ndense {
             let col = psd_width + local + c;
-            e[eq - 2][col] = if c % 2 == 0 { 1.0 + 0.2 * c as f64 } else { 0.0 };
-            e[eq - 1][col] = if c % 2 == 1 { 0.7 + 0.1 * c as f64 } else { 0.3 };
+            e[eq - 2][col] = if c % 2 == 0 {
+                1.0 + 0.2 * c as f64
+            } else {
+                0.0
+            };
+            e[eq - 1][col] = if c % 2 == 1 {
+                0.7 + 0.1 * c as f64
+            } else {
+                0.3
+            };
         }
         let d: Vec<f64> = (0..n).map(|j| 0.6 + 0.02 * (j % 11) as f64).collect();
         let a = selector(&e, &d);
@@ -1702,7 +1881,11 @@ mod tests {
         for k in 0..local + ndense {
             let off = eq + psd_width + k;
             // Scalings h = z / s spread over many orders of magnitude.
-            let h = if k >= local { dense_h } else { 10f64.powi((k % 9) as i32 - 4) };
+            let h = if k >= local {
+                dense_h
+            } else {
+                10f64.powi((k % 9) as i32 - 4)
+            };
             s_vec[off] = 1.0;
             z_vec[off] = h;
         }
