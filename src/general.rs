@@ -365,6 +365,16 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
                 }
                 match attempt {
                     Ok(out) if !real_schur_broke_down(&out) => return Ok(out),
+                    // The IPM converged but the original-data gate kept rejecting
+                    // complementarity (s·z = gap + r_p·z − r_d·x grows with ‖z‖)
+                    // until it broke down. The generic solver restarts from scratch
+                    // and does not do better on these models; keep the point.
+                    Ok(mut out) if only_complementarity_failed(&out) => {
+                        out.diagnostics.push(
+                            "Skipped generic QDLDL fallback: the block-Schur point meets the affine, gap and cone checks and fails only complementarity".into(),
+                        );
+                        return Ok(out);
+                    }
                     Ok(out) => {
                         real_schur_fallback = Some(native_failure(&out));
                         unsuccessful = Some(out);
@@ -408,6 +418,18 @@ fn real_schur_broke_down(out: &GeneralSolution) -> bool {
         out.status.as_str(),
         "numerical_error" | "insufficient_progress" | "unsolved"
     )
+}
+
+/// A broken-down point that passes every original-data check except
+/// complementarity, which stays finite.
+fn only_complementarity_failed(out: &GeneralSolution) -> bool {
+    let tol = out.requested_tolerance;
+    out.solution_kind == "point"
+        && original_point_errors(out).is_some_and(|[p, d, g, c, pc, dc]| {
+            c.is_finite()
+                && c > tol
+                && [p, d, g, pc, dc].iter().all(|v| v.is_finite() && *v <= tol)
+        })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1161,6 +1183,60 @@ mod real_schur_fallback_tests {
             source_objective_sign: 1,
             original_document: serde_json::Value::Null,
         }
+    }
+
+    fn point_with_errors(errors: [f64; 6]) -> GeneralSolution {
+        let [primal_affine, dual_affine, relative_gap, complementarity, pc, dc] = errors;
+        GeneralSolution {
+            engine: String::new(),
+            upstream_status: "numerical_error".into(),
+            optimizer_seconds: 0.,
+            requested_tolerance: 1e-8,
+            optimizer_tolerance: 1e-9,
+            equality_rows_removed: 0,
+            blas_backend: String::new(),
+            status: "numerical_error".into(),
+            solution_kind: "point".into(),
+            x: Vec::new(),
+            s: Vec::new(),
+            z: Vec::new(),
+            iterations: 0,
+            seconds: 0.,
+            primal_objective: Some(0.),
+            dual_objective: Some(0.),
+            internal_errors: Some(Residuals {
+                primal_affine,
+                dual_affine,
+                relative_gap,
+                complementarity,
+                primal_objective: 0.,
+                dual_objective: 0.,
+                primal_variable_objective: 0.,
+                dual_variable_objective: 0.,
+            }),
+            certificate_residuals: None,
+            primal_cone_violation: Some(pc),
+            dual_cone_violation: Some(dc),
+            kkt_backend: "block-schur".into(),
+            schur_backend: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_complementarity_failure_skips_the_generic_fallback() {
+        // pj_P2-like: residuals and gap pass, complementarity 3e-7 > 1e-8.
+        assert!(only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 0.])));
+        // Everything passes: not this case (and not a breakdown either).
+        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 1e-9, 0., 0.])));
+        // A residual, the gap or a cone check fails too: keep the fallback.
+        assert!(!only_complementarity_failed(&point_with_errors([2e-8, 1e-10, 1e-11, 3e-7, 0., 0.])));
+        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-6, 3e-7, 0., 0.])));
+        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 1e-6])));
+        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, f64::NAN, 0., 0.])));
+        let mut certificate = point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 0.]);
+        certificate.solution_kind = "primal_infeasibility_certificate".into();
+        assert!(!only_complementarity_failed(&certificate));
     }
 
     fn solve_with_injected_failure(p: &CanonicalProblem) -> Result<GeneralSolution> {
