@@ -50,11 +50,25 @@ impl Col<'_> {
                 true
             }
             Col::Sparse(rows, vals) => {
-                let mut pos = 0usize;
+                // Start at the first item's row: a column of a small block or
+                // panel is short next to the Schur column it lands in.
+                let mut items = items.peekable();
+                let mut pos = match items.peek() {
+                    Some(&(r0, _)) => rows.partition_point(|&x| x < r0),
+                    None => return true,
+                };
                 let mut ok = true;
                 for (r, v) in items {
-                    while pos < rows.len() && rows[pos] < r {
-                        pos += 1;
+                    // Gallop to the first pattern row >= r.
+                    if pos < rows.len() && rows[pos] < r {
+                        let mut step = 1usize;
+                        let mut lo = pos + 1;
+                        while lo + step < rows.len() && rows[lo + step - 1] < r {
+                            lo += step;
+                            step *= 2;
+                        }
+                        let hi = (lo + step).min(rows.len());
+                        pos = lo + rows[lo..hi].partition_point(|&x| x < r);
                     }
                     if pos < rows.len() && rows[pos] == r {
                         vals[pos] += v;
@@ -213,7 +227,7 @@ pub(super) struct GramBlock {
     ptr: Vec<usize>,
     ent: Vec<(usize, usize, f64)>,
     /// Estimated one-core time (ns) of this kernel and of the per-row kernels.
-    cost_gram: f64,
+    pub(super) cost_gram: f64,
     cost_rows: f64,
 }
 
@@ -601,6 +615,8 @@ pub(super) struct DenseCols {
     /// Entries `(position in rows, a)` of `ks[c]` at `ptr[c]..ptr[c + 1]`.
     ptr: Vec<usize>,
     ent: Vec<(usize, f64)>,
+    /// Estimated one-core time (ns) of `assemble`.
+    pub(super) cost: f64,
 }
 
 impl DenseCols {
@@ -620,7 +636,7 @@ impl DenseCols {
         }
         let len = |k: usize| kptr[k + 1] - kptr[k];
         let mut stamp = vec![usize::MAX; m];
-        let mut best: Option<(f64, usize)> = None;
+        let mut best: Option<(f64, usize, f64)> = None;
         for (i, tau) in [64usize, 128, 256, 512, 1024, 2048].into_iter().enumerate() {
             let (mut cols, mut union, mut saved) = (0usize, 0usize, 0.0f64);
             for k in run.clone().filter(|&k| len(k) >= tau) {
@@ -642,11 +658,11 @@ impl DenseCols {
                 + u * cols as f64
                 + 2000.0 * (u / PANEL as f64).ceil();
             let gain = saved - dense;
-            if gain > 0.0 && best.is_none_or(|(g, _)| gain > g) {
-                best = Some((gain, tau));
+            if gain > 0.0 && best.is_none_or(|(g, _, _)| gain > g) {
+                best = Some((gain, tau, dense));
             }
         }
-        let (_, tau) = best?;
+        let (_, tau, cost) = best?;
         let ks: Vec<usize> = run.filter(|&k| len(k) >= tau).collect();
         let mut rows: Vec<usize> = ks
             .iter()
@@ -665,7 +681,13 @@ impl DenseCols {
             }
             ptr.push(ent.len());
         }
-        Some(Self { ks, rows, ptr, ent })
+        Some(Self {
+            ks,
+            rows,
+            ptr,
+            ent,
+            cost,
+        })
     }
 
     /// Adds the columns' contribution; `w[k - first]` is the scaling of `k`.
@@ -720,6 +742,11 @@ const SMALL_CHUNKS: usize = 48;
 impl SmallGram {
     pub(super) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// Estimated one-core time (ns) of `assemble_lower`.
+    pub(super) fn cost_ns(&self) -> f64 {
+        self.blocks.iter().map(|b| b.cost_gram).sum()
     }
 
     pub(super) fn new(m: usize, blocks: Vec<GramBlock>) -> Self {

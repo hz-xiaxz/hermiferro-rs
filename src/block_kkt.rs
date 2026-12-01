@@ -134,7 +134,12 @@ impl Layout {
         self.pool
             .get_or_init(|| {
                 (threads > 1)
-                    .then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok())
+                    .then(|| {
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .ok()
+                    })
                     .flatten()
             })
             .as_ref()
@@ -334,46 +339,71 @@ fn schur_log() -> bool {
 /// kernel work of `SparseSchur::sparse_plan`. Calibrated on three bootstrap
 /// SDPs (m = 3845..10121) at 1 and 16 threads.
 mod cost {
-    /// Dense Cholesky.
-    const DENSE_RATE: f64 = 37e9;
-    /// Supernodal sparse Cholesky and multi-RHS solves.
-    const SPARSE_RATE: f64 = 25e9;
-    /// Single right-hand-side triangular solves (memory bound).
-    const SOLVE_RATE: f64 = 2e9;
-    /// Schur solves per refresh: about four KKT solves with refinement.
-    const SOLVES: f64 = 9.0;
-    /// Assembly work units per second.
+    //! Per-refresh time model for the storage choice. Rates refitted on
+    //! 2026-12-01 to per-refresh `HF_PROF` times of pw_P2_n, pj_P2 and pw_P3_n
+    //! at 1 and 16 threads (Intel Xeon w9-3595X, 16 pinned cores; the AMD EPYC
+    //! 7742 runs on rusty agree on every choice), with the Gram kernels
+    //! (`schur::gram`) on both storages.
+
+    /// Dense Cholesky, one thread (measured 51-53 GFlop/s; 375-670 at 16).
+    const DENSE_RATE: f64 = 50e9;
+    const DENSE_PER_THREAD: f64 = 0.5;
+    /// Supernodal sparse Cholesky, one thread (42-50; 92-146 at 16).
+    const SPARSE_RATE: f64 = 45e9;
+    const SPARSE_PER_THREAD: f64 = 0.13;
+    /// Single right-hand-side triangular solves, which do not speed up with
+    /// threads: dense `2 m^2` flops per solve at 3.0-3.7 GFlop/s, sparse
+    /// `4 nnz(L)` at 6.4-9.
+    const DENSE_SOLVE_RATE: f64 = 3.5e9;
+    const SPARSE_SOLVE_RATE: f64 = 6.5e9;
+    /// Schur solves per refresh (measured 5-10 with refinement).
+    const SOLVES: f64 = 8.0;
+    /// Assembly work units (`SparsePlan::work`, the per-row and column
+    /// kernels) per second.
     const ASM_RATE: f64 = 0.7e9;
     /// Column-at-a-time sparse assembly versus the dense path, one thread.
     const SPARSE_ASM_PENALTY: f64 = 1.25;
+    /// Gram parts (`SparseSchur::gram_ns`, one-core ns): speedup per added
+    /// thread (measured 3-6x at 16 threads), and their cost when the panels
+    /// are scattered into sparse columns relative to dense ones.
+    const GRAM_PER_THREAD: f64 = 0.25;
+    const SPARSE_GRAM_PENALTY: f64 = 1.2;
+
+    fn gram(gram_ns: f64, threads: usize) -> f64 {
+        gram_ns * 1e-9 / speedup(GRAM_PER_THREAD, threads)
+    }
 
     fn speedup(per_thread: f64, threads: usize) -> f64 {
         1.0 + per_thread * (threads.max(1) - 1) as f64
     }
 
-    pub(super) fn dense(m: usize, asm_work: f64, threads: usize) -> f64 {
+    pub(super) fn dense(m: usize, asm_work: f64, gram_ns: f64, threads: usize) -> f64 {
         let m = m as f64;
-        asm_work / (ASM_RATE * speedup(0.2, threads))
-            + m * m * m / 3.0 / (DENSE_RATE * speedup(0.4, threads))
-            + SOLVES * 2.0 * m * m / SOLVE_RATE
+        gram(gram_ns, threads)
+            + asm_work / (ASM_RATE * speedup(0.2, threads))
+            + m * m * m / 3.0 / (DENSE_RATE * speedup(DENSE_PER_THREAD, threads))
+            + SOLVES * 2.0 * m * m / DENSE_SOLVE_RATE
     }
 
     /// `flops` and `nnz_l` of the sparse factor, `k` split-off columns.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse(
         m: usize,
         asm_work: f64,
+        gram_ns: f64,
         flops: f64,
         nnz_l: f64,
         k: usize,
         threads: usize,
     ) -> f64 {
         let (m, k) = (m as f64, k as f64);
-        let rate = SPARSE_RATE * speedup(0.18, threads);
-        SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
+        let rate = SPARSE_RATE * speedup(SPARSE_PER_THREAD, threads);
+        SPARSE_GRAM_PENALTY * gram(gram_ns, threads)
+            + SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
             + flops / rate
             + 4.0 * k * nnz_l / rate
             + 2.0 * m * k * k / rate
-            + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SOLVE_RATE
+            + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SPARSE_SOLVE_RATE
     }
 }
 
@@ -417,11 +447,16 @@ fn select_sparse(
     let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
     let plan0 = assembler.sparse_plan(&[]).ok()?;
     let asm_work = plan0.work;
+    let gram_ns = if plan0.gram { assembler.gram_ns() } else { 0.0 };
     if schur_log() {
-        eprintln!("HF_SCHUR assembly work {asm_work:.3e}, deferred entries {}", plan0.deferred);
+        eprintln!(
+            "HF_SCHUR m={eq} assembly work {asm_work:.3e}, Gram parts {:.4}s one core, deferred entries {}",
+            gram_ns * 1e-9,
+            plan0.deferred
+        );
     }
     drop(plan0);
-    let dense_cost = cost::dense(eq, asm_work, threads);
+    let dense_cost = cost::dense(eq, asm_work, gram_ns, threads);
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
     let mut worse = 0;
@@ -443,6 +478,7 @@ fn select_sparse(
         let predicted = cost::sparse(
             eq,
             asm_work,
+            gram_ns,
             analysis.factor_flops(),
             analysis.solve_nnz(),
             k,
@@ -489,7 +525,11 @@ fn select_sparse(
     for &(b, _) in &scalars[..k] {
         exclude[b] = true;
         let (rows, coef) = assembler.scalar_block_column(b)?;
-        dense.push(DenseColumn { block: b, rows, coef });
+        dense.push(DenseColumn {
+            block: b,
+            rows,
+            coef,
+        });
     }
     let w_bytes = eq.saturating_mul(k).saturating_mul(size_of::<f64>());
     let solver =
@@ -736,8 +776,8 @@ impl SchurBackend for BlockKktBackend {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
                     eprintln!(
-                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3}",
-                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5]
+                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3}",
+                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6]
                     );
                     eprintln!(
                         "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} {}",
@@ -764,12 +804,16 @@ impl SchurBackend for BlockKktBackend {
                     st.fallbacks += 1;
                     let __t0 = std::time::Instant::now();
                     let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                    self.assembler
-                        .assemble_blocks_lower_parallel_into(&self.scaling, schur, threads)?;
+                    self.assembler.assemble_blocks_lower_parallel_into(
+                        &self.scaling,
+                        schur,
+                        threads,
+                    )?;
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     let schur = st.fallback.take().expect("assembled Schur buffer");
-                    st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_par(schur, threads)?);
+                    st.fallback_factor =
+                        Some(SpdFactor::from_checked_lower_owned_par(schur, threads)?);
                     st.dense_active = true;
                     crate::prof::add(crate::prof::FACTOR, __t1);
                 }
@@ -1768,8 +1812,16 @@ mod tests {
         // Rows eq-2 and eq-1 keep only dense coordinates, with independent coefficients.
         for c in 0..ndense {
             let col = psd_width + local + c;
-            e[eq - 2][col] = if c % 2 == 0 { 1.0 + 0.2 * c as f64 } else { 0.0 };
-            e[eq - 1][col] = if c % 2 == 1 { 0.7 + 0.1 * c as f64 } else { 0.3 };
+            e[eq - 2][col] = if c % 2 == 0 {
+                1.0 + 0.2 * c as f64
+            } else {
+                0.0
+            };
+            e[eq - 1][col] = if c % 2 == 1 {
+                0.7 + 0.1 * c as f64
+            } else {
+                0.3
+            };
         }
         let d: Vec<f64> = (0..n).map(|j| 0.6 + 0.02 * (j % 11) as f64).collect();
         let a = selector(&e, &d);
@@ -1790,7 +1842,11 @@ mod tests {
         for k in 0..local + ndense {
             let off = eq + psd_width + k;
             // Scalings h = z / s spread over many orders of magnitude.
-            let h = if k >= local { dense_h } else { 10f64.powi((k % 9) as i32 - 4) };
+            let h = if k >= local {
+                dense_h
+            } else {
+                10f64.powi((k % 9) as i32 - 4)
+            };
             s_vec[off] = 1.0;
             z_vec[off] = h;
         }
