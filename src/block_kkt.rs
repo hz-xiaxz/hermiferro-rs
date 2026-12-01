@@ -22,6 +22,9 @@ struct Layout {
     d: Vec<f64>,
     // F = E D^-1, in column-major COO order.
     f: SparseCoo,
+    // The same F in compressed row and column form for the threaded products.
+    f_csr: Compressed,
+    f_csc: Compressed,
     // Some cone coordinate appears in more than one equality row.
     overlapping: bool,
 }
@@ -96,30 +99,133 @@ impl Layout {
             *v /= d[col];
         }
         crate::finite(&f.value, "scaled block constraints")?;
+        let f_csc = Compressed::from_grouped(n, &f.col, &f.row, &f.value);
+        let f_csr = Compressed::from_coo(eq, &f.row, &f.col, &f.value);
         Ok(Self {
             n,
             eq,
             sides,
             d,
             f,
+            f_csr,
+            f_csc,
             overlapping,
         })
     }
-    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+    /// `out = F x`. Each row sums its terms in the column-major COO order, so
+    /// the result is bitwise identical to the serial COO loop for every
+    /// thread count.
+    fn f_mul(&self, x: &[f64], out: &mut [f64], threads: usize) {
         let __t = std::time::Instant::now();
         let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        out.fill(0.);
-        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
-            out[row] += v * x[col];
+        self.f_csr.mul(x, out, threads);
+    }
+    /// `out = F' y`, in the same per-column order as the serial COO loop.
+    fn ft_mul(&self, y: &[f64], out: &mut [f64], threads: usize) {
+        let __t = std::time::Instant::now();
+        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
+        self.f_csc.mul(y, out, threads);
+    }
+}
+
+/// A sparse matrix compressed along its output dimension: `out[k]` is the sum
+/// of `value[p] * x[index[p]]` over `p` in `ptr[k]..ptr[k + 1]`, in stored order.
+struct Compressed {
+    ptr: Vec<usize>,
+    index: Vec<usize>,
+    value: Vec<f64>,
+}
+
+impl Compressed {
+    /// Products below this many terms per thread run on fewer threads.
+    const MIN_TERMS_PER_THREAD: usize = 1 << 15;
+
+    /// From triplets already grouped by nondecreasing `outer` (COO column order).
+    fn from_grouped(len: usize, outer: &[usize], inner: &[usize], value: &[f64]) -> Self {
+        let mut ptr = vec![0usize; len + 1];
+        for &k in outer {
+            ptr[k + 1] += 1;
+        }
+        for k in 0..len {
+            ptr[k + 1] += ptr[k];
+        }
+        debug_assert!(outer.windows(2).all(|w| w[0] <= w[1]));
+        Self {
+            ptr,
+            index: inner.to_vec(),
+            value: value.to_vec(),
         }
     }
-    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
-        let __t = std::time::Instant::now();
-        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        out.fill(0.);
-        for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
-            out[col] += v * y[row];
+
+    /// Stable counting sort by `outer`: terms of one output keep their triplet order.
+    fn from_coo(len: usize, outer: &[usize], inner: &[usize], value: &[f64]) -> Self {
+        let mut ptr = vec![0usize; len + 1];
+        for &k in outer {
+            ptr[k + 1] += 1;
         }
+        for k in 0..len {
+            ptr[k + 1] += ptr[k];
+        }
+        let mut next = ptr[..len].to_vec();
+        let mut index = vec![0usize; inner.len()];
+        let mut vals = vec![0.0; inner.len()];
+        for ((&k, &i), &v) in outer.iter().zip(inner).zip(value) {
+            let p = next[k];
+            next[k] += 1;
+            index[p] = i;
+            vals[p] = v;
+        }
+        Self {
+            ptr,
+            index,
+            value: vals,
+        }
+    }
+
+    fn mul_range(&self, first: usize, x: &[f64], out: &mut [f64]) {
+        for (k, o) in out.iter_mut().enumerate() {
+            let (lo, hi) = (self.ptr[first + k], self.ptr[first + k + 1]);
+            let mut acc = 0.0;
+            for (&i, &v) in self.index[lo..hi].iter().zip(&self.value[lo..hi]) {
+                acc += v * x[i];
+            }
+            *o = acc;
+        }
+    }
+
+    fn mul(&self, x: &[f64], out: &mut [f64], threads: usize) {
+        let len = out.len();
+        let terms = self.index.len();
+        let workers = threads.min(terms / Self::MIN_TERMS_PER_THREAD).max(1);
+        if workers <= 1 || len < 2 * workers {
+            self.mul_range(0, x, out);
+            return;
+        }
+        // Contiguous output ranges with about equal numbers of terms.
+        std::thread::scope(|scope| {
+            let mut rest = out;
+            let mut first = 0usize;
+            for w in 1..=workers {
+                let end = if w == workers {
+                    len
+                } else {
+                    let target = terms * w / workers;
+                    self.ptr.partition_point(|&p| p < target).clamp(first, len)
+                };
+                let (chunk, tail) = rest.split_at_mut(end - first);
+                rest = tail;
+                let start = first;
+                first = end;
+                if chunk.is_empty() {
+                    continue;
+                }
+                if w == workers {
+                    self.mul_range(start, x, chunk);
+                } else {
+                    scope.spawn(move || self.mul_range(start, x, chunk));
+                }
+            }
+        });
     }
 }
 
@@ -251,11 +357,11 @@ impl SchurBackend for BlockKktBackend {
     }
 
     fn f_mul(&self, x: &[f64], out: &mut [f64]) {
-        self.layout.f_mul(x, out);
+        self.layout.f_mul(x, out, self.threads);
     }
 
     fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
-        self.layout.ft_mul(y, out);
+        self.layout.ft_mul(y, out, self.threads);
     }
 
     fn use_affine_slack_recovery(&self) -> bool {
