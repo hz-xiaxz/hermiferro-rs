@@ -1137,6 +1137,10 @@ impl SparseSchur {
                     } else {
                         block.kernels[p]
                     };
+                    if kernel == RowKernel::Pairs {
+                        pair_row_into_column(block, blocks[b as usize], p, scratch, deferred);
+                        continue;
+                    }
                     general_row_values(block, blocks[b as usize], p, kernel, work);
                     for (i, &value) in row_targets(block, p).zip(&work.vals) {
                         if i >= j {
@@ -1446,6 +1450,59 @@ fn target_values(block: &Block, p: usize, m: impl Fn(usize, usize) -> f64, vals:
             })
             .fold(0.0, |acc, x| acc + x)
     }));
+}
+
+/// Pair contraction (F3) of general row `p` (Schur column `j`) against its
+/// `row_targets`, written straight into the scratch column for rows `>= j`
+/// and into `deferred` for singleton rows above it. Same loop bodies as
+/// `accumulate_general_pairs_dense`; the buffered `general_row_values` path
+/// measured twice as slow for the many small blocks.
+#[inline(always)]
+fn pair_row_into_column(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    col: &mut [f64],
+    deferred: &mut Vec<(usize, usize, f64)>,
+) {
+    let (j, aj) = (&block.rows[p].0, &block.rows[p].1);
+    let j = *j;
+    for (i, a) in &block.singletons {
+        let mut value = 0.0;
+        for b in aj {
+            let coefficient = a.value * b.value;
+            value += if b.row == b.col {
+                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)])
+            } else {
+                2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                    + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+            };
+        }
+        if *i >= j {
+            col[*i] += value;
+        } else {
+            deferred.push((*i, j, value));
+        }
+    }
+    for (i, ai) in &block.rows[p..] {
+        let mut value = 0.0;
+        for a in ai {
+            for b in aj {
+                let coefficient = a.value * b.value;
+                let contraction = match (a.row == a.col, b.row == b.col) {
+                    (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
+                    (true, false) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)]),
+                    (false, true) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)]),
+                    (false, false) => {
+                        2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                            + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+                    }
+                };
+                value += contraction;
+            }
+        }
+        col[*i] += value;
+    }
 }
 
 /// Serial dense lower-triangle pair contraction of the general rows of a
