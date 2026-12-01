@@ -223,7 +223,7 @@ impl SplitSchur {
                 cap[b * rank + a] = s;
             }
         }
-        self.cap = SmallLu::factor(cap, rank)?;
+        self.cap = SmallLu::factor_par(cap, rank, threads)?;
         self.timings[2] = t_c.elapsed().as_secs_f64();
         self.w = w;
         self.factored = true;
@@ -269,15 +269,61 @@ impl SplitSchur {
     }
 }
 
+/// Capacitance matrices of at least this order are factored by colmat's
+/// blocked partial-pivoting LU on a thread team (a high pin threshold makes
+/// them large); smaller ones keep the plain loop.
+const BIG_CAP: usize = 128;
+
 /// Dense LU with partial pivoting of a small row-major square matrix.
 #[derive(Default)]
 struct SmallLu {
     n: usize,
     lu: Vec<f64>,
     piv: Vec<usize>,
+    /// Blocked factor (column-major `L\U` and row permutation) when `n >= BIG_CAP`.
+    big: Option<(Matrix, Vec<usize>, Vec<usize>)>,
 }
 
 impl SmallLu {
+    fn factor_par(a: Vec<f64>, n: usize, threads: usize) -> Result<Self> {
+        if n < BIG_CAP {
+            return Self::factor(a, n);
+        }
+        let scale = a.iter().fold(0.0f64, |m, &x| m.max(x.abs()));
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(Error::new("invalid split Schur capacitance matrix"));
+        }
+        let mut lu = Matrix::from_fn(n, n, |i, j| a[i * n + j]);
+        let mut perm = vec![0usize; n];
+        let mut perm_inv = vec![0usize; n];
+        let req = colmat::linalg::lu::partial_pivoting::factor::lu_in_place_scratch::<usize, f64>(
+            n,
+            n,
+            colmat::Par::Seq.shape(),
+            Default::default(),
+        );
+        let mut mem = colmat::dyn_stack::MemBuffer::new(req);
+        colmat::team::with_team(threads.max(1), |par| {
+            colmat::linalg::lu::partial_pivoting::factor::lu_in_place(
+                lu.as_mut(),
+                &mut perm,
+                &mut perm_inv,
+                par,
+                colmat::dyn_stack::MemStack::new(&mut mem),
+                Default::default(),
+            );
+        });
+        if (0..n).any(|i| !(lu[(i, i)].abs() > scale * 1e-300)) {
+            return Err(Error::new("singular split Schur capacitance matrix"));
+        }
+        Ok(Self {
+            n,
+            lu: Vec::new(),
+            piv: Vec::new(),
+            big: Some((lu, perm, perm_inv)),
+        })
+    }
+
     fn factor(mut a: Vec<f64>, n: usize) -> Result<Self> {
         let mut piv: Vec<usize> = (0..n).collect();
         let scale = a.iter().fold(0.0f64, |m, &x| m.max(x.abs()));
@@ -313,10 +359,33 @@ impl SmallLu {
                 }
             }
         }
-        Ok(Self { n, lu: a, piv })
+        Ok(Self {
+            n,
+            lu: a,
+            piv,
+            big: None,
+        })
     }
 
     fn solve_in_place(&self, b: &mut [f64]) {
+        if let Some((lu, perm, perm_inv)) = &self.big {
+            let n = self.n;
+            let req = colmat::linalg::lu::partial_pivoting::solve::solve_in_place_scratch::<
+                usize,
+                f64,
+            >(n, 1, colmat::Par::Seq.shape());
+            let mut mem = colmat::dyn_stack::MemBuffer::new(req);
+            let perm = unsafe { colmat::perm::PermRef::new_unchecked(perm, perm_inv, n) };
+            colmat::linalg::lu::partial_pivoting::solve::solve_in_place(
+                lu.as_ref(),
+                lu.as_ref(),
+                perm,
+                colmat::MatMut::from_column_major_slice_mut(b, n, 1),
+                colmat::Par::Seq,
+                colmat::dyn_stack::MemStack::new(&mut mem),
+            );
+            return;
+        }
         let n = self.n;
         let mut x: Vec<f64> = self.piv.iter().map(|&p| b[p]).collect();
         for i in 0..n {
@@ -340,6 +409,37 @@ impl SmallLu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_lu_matches_small_lu_on_indefinite_system() {
+        let n = 300;
+        let a: Vec<f64> = (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                let v = (((i * 31 + j * 17) % 97) as f64 / 97.0) - 0.5;
+                if i == j {
+                    v + if i % 2 == 0 { 3.0 } else { -3.0 }
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+        let b: Vec<f64> = (0..n)
+            .map(|i| (0..n).map(|j| a[i * n + j] * x[j]).sum())
+            .collect();
+        for threads in [1, 4] {
+            let lu = SmallLu::factor_par(a.clone(), n, threads).unwrap();
+            assert!(lu.big.is_some());
+            let mut y = b.clone();
+            lu.solve_in_place(&mut y);
+            let err = y
+                .iter()
+                .zip(&x)
+                .fold(0.0f64, |m, (p, q)| m.max((p - q).abs()));
+            assert!(err < 1e-10, "threads {threads}: error {err}");
+        }
+    }
 
     #[test]
     fn small_lu_solves_indefinite_system() {
