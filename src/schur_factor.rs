@@ -312,6 +312,27 @@ impl SparseSchurSolver {
         )
     }
 
+    /// `out = A x` for the symmetric matrix whose lower triangle is stored.
+    pub(crate) fn sym_matvec(&self, x: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        let col_ptr = self.symbolic_a.col_ptr();
+        let row_idx = self.symbolic_a.row_idx();
+        for j in 0..self.eq {
+            let xj = x[j];
+            let mut acc = 0.0;
+            for t in col_ptr[j]..col_ptr[j + 1] {
+                let (i, a) = (row_idx[t], self.values[t]);
+                if i == j {
+                    acc += a * xj;
+                } else {
+                    out[i] += a * xj;
+                    acc += a * x[i];
+                }
+            }
+            out[j] += acc;
+        }
+    }
+
     /// Current diagonal entry `(j, j)` of the assembled matrix.
     pub(crate) fn diag(&self, j: usize) -> f64 {
         self.values[self.symbolic_a.col_ptr()[j]]

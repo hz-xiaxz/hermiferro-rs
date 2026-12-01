@@ -62,6 +62,10 @@ pub(crate) struct SplitSchur {
     pins_set: Vec<bool>,
     /// Seconds of the last refresh: factor (all rounds), W, capacitance; rounds.
     pub(crate) timings: [f64; 4],
+    /// Relative residual `|M x - b| / |b|` of the scaled split solve on a
+    /// probe right-hand side after the last factorization (diagnostic only,
+    /// measured when `factorize` is asked to; NaN otherwise).
+    pub(crate) probe_residual: f64,
     factored: bool,
 }
 
@@ -86,6 +90,7 @@ impl SplitSchur {
             pinned: 0,
             pins_set: vec![false; eq],
             timings: [0.0; 4],
+            probe_residual: 0.0,
             factored: false,
         }
     }
@@ -108,8 +113,14 @@ impl SplitSchur {
     /// Completes a refresh after `M_s` was assembled into `self.sparse`:
     /// builds `U` from the scalar scalings `g(block)`, pins dominated rows,
     /// factors `P`, and forms `W` and the capacitance factor.
-    pub(crate) fn factorize(&mut self, g: impl Fn(usize) -> f64, threads: usize) -> Result<()> {
+    pub(crate) fn factorize(
+        &mut self,
+        g: impl Fn(usize) -> f64,
+        threads: usize,
+        probe: bool,
+    ) -> Result<()> {
         self.factored = false;
+        self.probe_residual = f64::NAN;
         let eq = self.eq;
         self.v_rows.clear();
         self.v_vals.clear();
@@ -186,6 +197,9 @@ impl SplitSchur {
         if rank == 0 {
             self.w = Matrix::zeros(eq, 0);
             self.factored = true;
+            if probe {
+                self.probe_residual = self.probe()?;
+            }
             return Ok(());
         }
         let mut w = Matrix::zeros(eq, rank);
@@ -224,7 +238,75 @@ impl SplitSchur {
         self.timings[2] = t_c.elapsed().as_secs_f64();
         self.w = w;
         self.factored = true;
+        if probe {
+            self.probe_residual = self.probe()?;
+        }
         Ok(())
+    }
+
+    /// `out = (P + V S V') x` in the scaled space (`P` includes the pins).
+    fn scaled_matvec(&self, x: &[f64], out: &mut [f64]) {
+        self.sparse.sym_matvec(x, out);
+        for ((rows, vals), &sign) in self.v_rows.iter().zip(&self.v_vals).zip(&self.signs) {
+            let t: f64 = rows.iter().zip(vals).map(|(&r, &v)| v * x[r]).sum();
+            if t != 0.0 {
+                for (&r, &v) in rows.iter().zip(vals) {
+                    out[r] += sign * v * t;
+                }
+            }
+        }
+    }
+
+    /// Solves the scaled system `(P + V S V') y = r` in place.
+    fn solve_scaled(&self, y: &mut [f64]) -> Result<()> {
+        let mut col = Matrix::from_fn(self.eq, 1, |i, _| y[i]);
+        self.sparse.solve_in_place(&mut col)?;
+        y.copy_from_slice(col.col_as_slice(0));
+        let rank = self.signs.len();
+        if rank > 0 {
+            let mut t: Vec<f64> = (0..rank)
+                .map(|a| {
+                    self.v_rows[a]
+                        .iter()
+                        .zip(&self.v_vals[a])
+                        .map(|(&r, &v)| v * y[r])
+                        .sum()
+                })
+                .collect();
+            self.cap.solve_in_place(&mut t);
+            for (a, &za) in t.iter().enumerate() {
+                if za != 0.0 {
+                    for (yi, &wi) in y.iter_mut().zip(self.w.col_as_slice(a)) {
+                        *yi -= wi * za;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Relative residual of one scaled solve with a fixed right-hand side
+    /// `b = M x0`. The factor of `P` alone is backward stable; the Woodbury
+    /// correction is not when `C` is nearly singular (many pins), and this
+    /// catches it before the IPM sees inaccurate directions.
+    fn probe(&self) -> Result<f64> {
+        let eq = self.eq;
+        let x0: Vec<f64> = (0..eq)
+            .map(|i| 1.0 + 0.5 * (((i * 7919) % 13) as f64 / 13.0 - 0.5))
+            .collect();
+        let mut b = vec![0.0; eq];
+        self.scaled_matvec(&x0, &mut b);
+        let mut x = b.clone();
+        self.solve_scaled(&mut x)?;
+        let mut r = vec![0.0; eq];
+        self.scaled_matvec(&x, &mut r);
+        let bn = crate::linalg::inf_norm(&b);
+        let rn = r
+            .iter()
+            .zip(&b)
+            .fold(0.0f64, |m, (&ri, &bi)| m.max((ri - bi).abs()));
+        let rel = rn / bn;
+        Ok(if rel.is_finite() { rel } else { f64::INFINITY })
     }
 
     pub(crate) fn solve_in_place(&self, rhs: &mut Matrix) -> Result<()> {
@@ -234,31 +316,14 @@ impl SplitSchur {
         if rhs.nrows() != self.eq {
             return Err(Error::new("split Schur solve dimension mismatch"));
         }
-        let rank = self.signs.len();
-        let mut t = vec![0.0; rank];
+        let mut y = vec![0.0; self.eq];
         for c in 0..rhs.ncols() {
-            let mut col = Matrix::from_fn(self.eq, 1, |i, _| rhs[(i, c)] * self.dinv[i]);
-            self.sparse.solve_in_place(&mut col)?;
-            let y = col.col_as_slice_mut(0);
-            if rank > 0 {
-                for (a, ta) in t.iter_mut().enumerate() {
-                    let mut sum = 0.0;
-                    for (&r, &v) in self.v_rows[a].iter().zip(&self.v_vals[a]) {
-                        sum += v * y[r];
-                    }
-                    *ta = sum;
-                }
-                self.cap.solve_in_place(&mut t);
-                for (a, &za) in t.iter().enumerate() {
-                    if za != 0.0 {
-                        for (yi, &wi) in y.iter_mut().zip(self.w.col_as_slice(a)) {
-                            *yi -= wi * za;
-                        }
-                    }
-                }
-            }
             let out = rhs.col_as_slice_mut(c);
-            for ((o, &yi), &di) in out.iter_mut().zip(y.iter()).zip(&self.dinv) {
+            for ((yi, &o), &di) in y.iter_mut().zip(out.iter()).zip(&self.dinv) {
+                *yi = o * di;
+            }
+            self.solve_scaled(&mut y)?;
+            for ((o, &yi), &di) in out.iter_mut().zip(&y).zip(&self.dinv) {
                 *o = yi * di;
             }
         }

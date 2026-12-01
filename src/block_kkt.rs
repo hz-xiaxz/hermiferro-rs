@@ -163,7 +163,18 @@ pub(crate) struct SparseStorage {
     fallback_factor: Option<SpdFactor>,
     dense_active: bool,
     pub(crate) fallbacks: usize,
+    /// Pinned rows above which a refresh is redone densely (`HF_PIN_LIMIT`).
+    pin_limit: usize,
+    /// Set once a probe fails: the split stays inaccurate as the IPM
+    /// approaches the boundary, so later refreshes go dense directly.
+    sticky_dense: bool,
 }
+
+/// Default for `SparseStorage::pin_limit`. Pins grow late in the IPM as the
+/// split-off columns dominate rows of `M`; with many of them the Woodbury
+/// step cancels O(1) terms and refinement stalls (pw_P3_n: at most 19 pins
+/// while the split solve stays accurate, then 81, 258, 351, ...).
+const PIN_LIMIT: usize = 64;
 
 /// How the block Schur storage is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +387,11 @@ fn select_sparse(
         fallback_factor: None,
         dense_active: false,
         fallbacks: 0,
+        pin_limit: std::env::var("HF_PIN_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PIN_LIMIT),
+        sticky_dense: false,
     })
 }
 
@@ -576,6 +592,16 @@ impl SchurBackend for BlockKktBackend {
                     )?);
                 }
             }
+            SchurStorage::Sparse(st) if st.sticky_dense => {
+                let threads = self.threads;
+                let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
+                self.assembler
+                    .assemble_blocks_lower_parallel_into(&self.scaling, schur, threads)?;
+                let schur = st.fallback.take().expect("assembled Schur buffer");
+                st.fallback_factor =
+                    Some(SpdFactor::from_checked_lower_owned_with_threads(schur, threads)?);
+                st.dense_active = true;
+            }
             SchurStorage::Sparse(st) => {
                 let threads = self.threads;
                 let started = std::time::Instant::now();
@@ -590,7 +616,7 @@ impl SchurBackend for BlockKktBackend {
                 )?;
                 let assembled = started.elapsed().as_secs_f64();
                 let blocks = self.scaling.blocks();
-                let factored = st.split.factorize(|b| blocks[b][(0, 0)], threads);
+                let factored = st.split.factorize(|b| blocks[b][(0, 0)], threads, schur_log());
                 if schur_log() {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
@@ -599,7 +625,7 @@ impl SchurBackend for BlockKktBackend {
                         ph[0], ph[1], ph[2], ph[3], ph[4], ph[5]
                     );
                     eprintln!(
-                        "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} {}",
+                        "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} probe {:.1e} {}",
                         st.split.rank(),
                         st.split.pinned(),
                         assembled,
@@ -607,18 +633,29 @@ impl SchurBackend for BlockKktBackend {
                         t[3],
                         t[1],
                         t[2],
+                        st.split.probe_residual,
                         match &factored {
                             Ok(()) => "ok".to_string(),
                             Err(e) => format!("failed: {e}"),
                         }
                     );
                 }
-                if let Err(err) = factored {
-                    // The sparse factor of M_s broke down (M_s is far more
-                    // singular than M near the boundary). Use dense storage for
-                    // this refresh when it fits.
-                    if !st.dense_fits {
-                        return Err(err);
+                let inaccurate = factored.is_ok() && st.split.pinned() > st.pin_limit;
+                if (factored.is_err() || inaccurate) && st.dense_fits {
+                    // The sparse factor of M_s broke down, or the split solve
+                    // lost accuracy (M_s is far more singular than M near the
+                    // boundary, and many pinned rows make the Woodbury step
+                    // inaccurate). Use dense storage for this refresh, and for
+                    // the rest of the solve once accuracy was lost.
+                    if inaccurate {
+                        st.sticky_dense = true;
+                        if schur_log() {
+                            eprintln!(
+                                "HF_SCHUR switching to dense: {} pinned rows > {}",
+                                st.split.pinned(),
+                                st.pin_limit
+                            );
+                        }
                     }
                     st.fallbacks += 1;
                     let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
@@ -628,6 +665,8 @@ impl SchurBackend for BlockKktBackend {
                     st.fallback_factor =
                         Some(SpdFactor::from_checked_lower_owned_with_threads(schur, threads)?);
                     st.dense_active = true;
+                } else {
+                    factored?;
                 }
             }
         }
