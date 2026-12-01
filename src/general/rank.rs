@@ -31,9 +31,18 @@ impl EqualityReduction {
             for (local, &row) in rows.iter().enumerate() {
                 local_row[row] = local;
             }
-            if self.well_conditioned_rows(&columns, &local_row, width, max_bytes, threads) {
+            let __t = Instant::now();
+            let __ok = self.well_conditioned_rows(&columns, &local_row, width, max_bytes, threads);
+            if crate::prof::on() && width >= 64 {
+                eprintln!(
+                    "HF_PROF rank component rows={width} columns={height} gram_test={:.3}s ok={__ok}",
+                    __t.elapsed().as_secs_f64()
+                );
+            }
+            if __ok {
                 continue;
             }
+            let __tq = Instant::now();
             // Count the transpose, its QR copy, and factorization workspace.
             let bytes = height
                 .saturating_add(15)
@@ -57,6 +66,9 @@ impl EqualityReduction {
                 transpose.col_piv_qr(par)
             });
             drop(transpose);
+            if crate::prof::on() {
+                eprintln!("HF_PROF rank qr rows={width} columns={height} {:.3}s", __tq.elapsed().as_secs_f64());
+            }
             let upper = qr.thin_R();
             let rank = affine_rows::qr_rank(upper, height, width);
             // Forming the Schur matrix squares the conditioning of the rows.
@@ -138,6 +150,7 @@ impl EqualityReduction {
         {
             return false;
         }
+        let __tb = Instant::now();
         let mut gram = Matrix::zeros(width, width);
         let mut entries = Vec::new();
         for terms in columns {
@@ -151,6 +164,9 @@ impl EqualityReduction {
                     gram[(i, j)] += vi * vj;
                 }
             }
+        }
+        if crate::prof::on() {
+            eprintln!("HF_PROF rank gram_build rows={width} {:.3}s", __tb.elapsed().as_secs_f64());
         }
         let largest = (0..width).map(|i| gram[(i, i)]).fold(0.0, f64::max);
         let shift = GRAM_SHIFT * largest;

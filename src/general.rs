@@ -471,7 +471,12 @@ impl SolveRun<'_> {
         cones: &[ConeSpec],
         seconds: f64,
     ) -> Result<(bool, Option<EqualityReduction>)> {
-        match crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)? {
+        let __t = Instant::now();
+        let __terms = crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)?;
+        if crate::prof::on() {
+            eprintln!("HF_PROF rank overlap_terms {:.3}s", __t.elapsed().as_secs_f64());
+        }
+        match __terms {
             None => Ok((false, None)),
             Some(terms) => {
                 self.charge_elapsed = true;
