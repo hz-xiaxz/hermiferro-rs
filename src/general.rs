@@ -1101,7 +1101,10 @@ fn solution_max_error(out: &GeneralSolution) -> f64 {
     if let Some(errors) = &out.certificate_residuals {
         maximum(&[errors.normalization, errors.affine, errors.cone])
     } else {
-        original_point_errors(out).map_or(f64::INFINITY, |errors| maximum(&errors))
+        // Complementarity is reported but not gated (see `check_solution`).
+        original_point_errors(out).map_or(f64::INFINITY, |[p, d, g, c, pc, dc]| {
+            if c.is_finite() { maximum(&[p, d, g, pc, dc]) } else { f64::INFINITY }
+        })
     }
 }
 
@@ -1294,14 +1297,18 @@ pub(crate) fn check_point(
     };
     let pc = cone_violation(p, &out.s, false)? / (1.0 + inf_norm(&p.b));
     let dc = cone_violation(p, &out.z, true)? / (1.0 + inf_norm(&p.c));
+    // Acceptance follows MOSEK and Clarabel: affine residuals, objective gap
+    // and cone feasibility. Complementarity is reported but not gated, since
+    // s·z = (pobj − dobj) + r_p·z − r_d·x: with large ‖z‖ or ‖x‖ it measures
+    // the affine residuals times the variable norm, not an extra defect.
     let accepted = scale.is_finite()
         && errors.primal_objective.is_finite()
         && errors.dual_objective.is_finite()
+        && errors.complementarity.is_finite()
         && [
             errors.primal_affine,
             errors.dual_affine,
             errors.relative_gap,
-            errors.complementarity,
             pc,
             dc,
         ]
@@ -1310,7 +1317,7 @@ pub(crate) fn check_point(
     if solved && !accepted {
         out.status = "validation_failed".into();
         out.diagnostics
-            .push("Original-data affine, cone, gap or complementarity check failed".into());
+            .push("Original-data affine, cone or gap check failed".into());
     }
     out.primal_objective = errors
         .primal_objective
