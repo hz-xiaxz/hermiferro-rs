@@ -2,6 +2,8 @@
 use crate::block_diagonal::PsdBlockDiagonal;
 use crate::linalg::{Matrix, check_symmetric};
 use crate::{BlockPsdEquality, Error, Result};
+mod gram;
+
 use colmat::{
     Accum, MatMut, MatRef, Par,
     linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul},
@@ -105,6 +107,8 @@ pub struct SparseSchur {
     blocks: Vec<Block>,
     diag: DiagPart,
     small: SmallPart,
+    /// Blocks assembled by the whole-block Gram kernel on dense storage.
+    gram: Vec<Option<gram::GramBlock>>,
 }
 
 /// The 1x1 blocks (scalar or orthant coordinates). Their lower Schur
@@ -613,12 +617,25 @@ impl SparseSchur {
                 .collect(),
             diag: DiagPart::default(),
             small: SmallPart::default(),
+            gram: Vec::new(),
         };
         schur.diag = DiagPart::new(m, &schur.blocks);
         // HF_NO_SMALL=1 keeps the pair loop for side 2..8 blocks (bitwise equal to the serial path).
         if std::env::var_os("HF_NO_SMALL").is_none() {
             schur.small = SmallPart::new(m, &schur.blocks, &schur.diag.fast);
         }
+        schur.gram = schur
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(b, block)| {
+                let taken = schur.diag.is_fast(b) || schur.small.fast.get(b).copied().unwrap_or(false);
+                (!taken
+                    && block.side >= 2
+                    && gram::GramBlock::choose(block) == gram::DenseChoice::Gram)
+                    .then(|| gram::GramBlock::new(block))
+            })
+            .collect();
         Ok(schur)
     }
     /// Allocate and assemble the full symmetric Schur matrix under `max_bytes`.
@@ -684,12 +701,15 @@ impl SparseSchur {
                 return Err(Error::new("Schur scaling side mismatch"));
             }
         }
-        for j in 0..self.m {
-            out.col_as_slice_mut(j)[j..].fill(0.0);
-        }
         let workers = threads.max(1);
+        lower_columns_parallel(out, workers, |j, col| {
+            col[j..].fill(0.0);
+            true
+        });
         if !self.small.is_empty() {
+            let __t = std::time::Instant::now();
             self.small.assemble_lower(blocks, out, workers);
+            crate::prof::add(crate::prof::ASM_SMALL, __t);
         }
         for (index, (block, &w)) in self.blocks.iter().zip(blocks).enumerate() {
             if self.small.fast.get(index).copied().unwrap_or(false) {
@@ -697,8 +717,18 @@ impl SparseSchur {
             }
             if self.diag.is_fast(index) {
                 if let Some(run) = self.diag.run_starting_at(index) {
+                    let __t = std::time::Instant::now();
                     self.diag.assemble_run(run, blocks, out, workers);
+                    crate::prof::add(crate::prof::ASM_DIAG, __t);
                 }
+                continue;
+            }
+            let __t = std::time::Instant::now();
+            let __gp = crate::prof::Guard(crate::prof::ASM_PSD, __t);
+            let __pb = PrintBlock(index, block.side, block.rows.len(), block.singletons.len(), __t);
+            if let Some(g) = self.gram.get(index).and_then(Option::as_ref)
+                && g.assemble_lower(w, out, workers)
+            {
                 continue;
             }
             let n_sing = block.singletons.len();
@@ -771,7 +801,10 @@ impl SparseSchur {
                     }
                 }
             }
-            if workers > 1 && block.side >= 16 && block.rows.len() >= 2 * workers {
+            if workers > 1
+                && block.rows.len() >= 2 * workers
+                && (block.side >= SMALL_BLOCK_SIDE || general_pair_work(block) >= 1 << 16)
+            {
                 accumulate_general_rows_parallel(block, w, out, workers);
             } else if block.dense_kernel == RowKernel::Gemm {
                 accumulate_general_via_gemm(block, w, out);
@@ -779,8 +812,11 @@ impl SparseSchur {
                 accumulate_general_pairs_dense(block, w, out);
             }
         }
-        for j in 0..self.m {
-            crate::finite(&out.col_as_slice(j)[j..], "Schur contraction")?;
+        if !lower_columns_parallel(out, workers, |j, col| col[j..].iter().all(|v| v.is_finite())) {
+            // Serial pass for the error of the first offending column.
+            for j in 0..self.m {
+                crate::finite(&out.col_as_slice(j)[j..], "Schur contraction")?;
+            }
         }
         Ok(())
     }
@@ -938,6 +974,77 @@ impl SparseSchur {
             }
         }
         Ok(())
+    }
+}
+
+/// Runs `f(j, column j)` over all columns of `out` on up to `workers` threads,
+/// in contiguous column ranges of about equal lower-triangle area. Returns
+/// whether every call returned `true`.
+fn lower_columns_parallel(
+    out: &mut Matrix,
+    workers: usize,
+    f: impl Fn(usize, &mut [f64]) -> bool + Sync,
+) -> bool {
+    let m = out.ncols();
+    let area = m * (m + 1) / 2;
+    let workers = workers.min(area / (1 << 18)).max(1);
+    let run = |j0: usize, mut cols: MatMut<'_, f64>| {
+        let mut ok = true;
+        for c in 0..cols.ncols() {
+            let col = cols.as_mut().col_mut(c).try_as_col_major_mut().unwrap().as_slice_mut();
+            ok &= f(j0 + c, col);
+        }
+        ok
+    };
+    if workers <= 1 {
+        return run(0, out.as_mut());
+    }
+    let mut chunks = Vec::with_capacity(workers);
+    let mut rest = out.as_mut();
+    let (mut j0, mut done) = (0usize, 0usize);
+    for w in 1..=workers {
+        let target = area * w / workers;
+        let mut j1 = j0;
+        while j1 < m && (done < target || w == workers) {
+            done += m - j1;
+            j1 += 1;
+        }
+        let (left, right) = rest.split_at_col_mut(j1 - j0);
+        chunks.push((j0, left));
+        rest = right;
+        j0 = j1;
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|(j0, cols)| scope.spawn(move || run(j0, cols)))
+            .collect();
+        handles.into_iter().all(|h| h.join().expect("Schur column worker panicked"))
+    })
+}
+
+/// Coefficient pairs the pair kernel contracts for the general rows of a block.
+fn general_pair_work(block: &Block) -> usize {
+    let general: usize = block.rows.iter().map(|(_, e)| e.len()).sum();
+    let all = general + block.singletons.len();
+    general.saturating_mul(all)
+}
+
+/// Local-only profiling: `HF_PROF_BLOCKS=1` prints each PSD block's assembly time.
+struct PrintBlock(usize, usize, usize, usize, std::time::Instant);
+impl Drop for PrintBlock {
+    fn drop(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("HF_PROF_BLOCKS").is_some()) {
+            eprintln!(
+                "HF_BLK b={} side={} general_rows={} singletons={} t={:.4}",
+                self.0,
+                self.1,
+                self.2,
+                self.3,
+                self.4.elapsed().as_secs_f64()
+            );
+        }
     }
 }
 
