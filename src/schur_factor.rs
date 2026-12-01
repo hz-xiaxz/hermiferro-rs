@@ -440,6 +440,12 @@ pub(crate) fn tree_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("HF_TREE").is_none_or(|v| v != "0"))
 }
 
+/// `HF_TREE_SOLVE=0` keeps colmat's serial solve with the tree factor.
+fn tree_solve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE").is_none_or(|v| v != "0"))
+}
+
 /// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
 pub(crate) struct SparseSchurSolver {
     eq: usize,
@@ -913,6 +919,10 @@ impl SparseSchurSolver {
             return Err(Error::new("sparse Schur solve dimension mismatch"));
         }
         check_finite(rhs)?;
+        if let Some(tree) = self.tree.as_ref().filter(|_| tree_solve_enabled()) {
+            tree.solve(&self.numeric, rhs.col_as_slice_mut(0));
+            return check_finite(rhs);
+        }
         let mut scratch = self
             .solve_scratch
             .lock()
@@ -1144,6 +1154,33 @@ mod tree_tests {
                 .zip(&s.numeric)
                 .fold(0.0f64, |a, (x, y)| a.max((x - y).abs()));
             assert!(err <= 1e-12 * scale, "threads {threads}: max diff {err}");
+        }
+        // Solves: the tree solve agrees with colmat's on the same factor and
+        // repeats bitwise.
+        let n = rows.len();
+        let b = Matrix::from_fn(n, 1, |i, _| ((i * 37 + 11) % 101) as f64 / 50.0 - 1.0);
+        for threads in [2, 5, 16] {
+            load(&mut s, &vals);
+            assert!(s.factorize_checked(threads, 0.0).unwrap().is_ok());
+            let mut x = b.clone();
+            s.solve_in_place(&mut x).unwrap();
+            let mut again = b.clone();
+            s.solve_in_place(&mut again).unwrap();
+            assert_eq!(x.col_as_slice(0), again.col_as_slice(0));
+            let tree = s.tree.take();
+            let mut reference = b.clone();
+            s.solve_in_place(&mut reference).unwrap();
+            s.tree = tree;
+            let scale = reference
+                .col_as_slice(0)
+                .iter()
+                .fold(0.0f64, |a, &v| a.max(v.abs()));
+            let err = reference
+                .col_as_slice(0)
+                .iter()
+                .zip(x.col_as_slice(0))
+                .fold(0.0f64, |a, (p, q)| a.max((p - q).abs()));
+            assert!(err <= 1e-11 * scale, "threads {threads}: solve diff {err}");
         }
         // An indefinite matrix: both report the same pivot.
         let (rows, mut vals) = grid(60, 0.5);

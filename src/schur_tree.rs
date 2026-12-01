@@ -35,6 +35,13 @@ const PAR_MIN_FLOPS: f64 = 2e6;
 /// Diagonal blocks at least this wide use a colmat thread team.
 const TEAM_MIN_COLS: usize = 384;
 
+/// `HF_TREE_SOLVE_TEAM=0` solves the top supernodes serially (a colmat team
+/// is built per call, which costs more than a short solve gains).
+fn solve_team_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE_TEAM").is_none_or(|v| v != "0"))
+}
+
 pub(crate) struct TreePlan {
     pub(crate) threads: usize,
     ns: usize,
@@ -55,6 +62,14 @@ pub(crate) struct TreePlan {
     n: usize,
     /// Update flops received by each supernode.
     recv: Vec<f64>,
+    /// Permutation of the factor: `fwd[new] = old`.
+    fwd: Vec<usize>,
+    /// Rows of the top supernodes.
+    top_row: Vec<bool>,
+    /// Maximal low subtrees per solve worker (each task in increasing order).
+    solve_tasks: Vec<Vec<Vec<usize>>>,
+    /// Persistent workers for the solves' low phases (built on first use).
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -136,9 +151,9 @@ impl TreePlan {
             next[s] += 1;
         }
         // Lower entries of P A P' by supernode, as offsets into its values.
-        let inv: Vec<usize> = match llt.perm() {
-            Some(p) => p.arrays().1.to_vec(),
-            None => (0..n).collect(),
+        let (fwd, inv): (Vec<usize>, Vec<usize>) = match llt.perm() {
+            Some(p) => (p.arrays().0.to_vec(), p.arrays().1.to_vec()),
+            None => ((0..n).collect(), (0..n).collect()),
         };
         let col_ptr = symbolic_a.col_ptr();
         let row_idx = symbolic_a.row_idx();
@@ -212,7 +227,48 @@ impl TreePlan {
                 big.0,
             );
         }
+        // Maximal low subtrees, by their root, with the entries they hold;
+        // largest first onto the least loaded solve worker.
+        let mut task_of = vec![NONE; ns];
+        let mut tasks: Vec<(Vec<usize>, usize)> = Vec::new();
+        for s in (0..ns).rev() {
+            if top[s] {
+                continue;
+            }
+            let p = parent[s];
+            task_of[s] = if p == NONE || top[p] {
+                tasks.push((Vec::new(), 0));
+                tasks.len() - 1
+            } else {
+                task_of[p]
+            };
+        }
+        for s in 0..ns {
+            if task_of[s] != NONE {
+                let t = &mut tasks[task_of[s]];
+                t.0.push(s);
+                t.1 += val_ptr[s + 1] - val_ptr[s];
+            }
+        }
+        let workers = threads.max(1);
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        order.sort_by(|&a, &b| tasks[b].1.cmp(&tasks[a].1).then(a.cmp(&b)));
+        let mut load = vec![0usize; workers];
+        let mut solve_tasks: Vec<Vec<Vec<usize>>> = vec![Vec::new(); workers];
+        for t in order {
+            let w = (0..workers).min_by_key(|&w| (load[w], w)).unwrap();
+            load[w] += tasks[t].1;
+            solve_tasks[w].push(std::mem::take(&mut tasks[t].0));
+        }
+        let mut top_row = vec![false; n];
+        for &s in &top_order {
+            top_row[begin[s]..begin[s + 1]].fill(true);
+        }
         Some(Self {
+            fwd,
+            top_row,
+            solve_tasks,
+            pool: std::sync::OnceLock::new(),
             threads,
             ns,
             begin,
@@ -565,6 +621,181 @@ impl TreePlan {
         match fail.into_inner() {
             NONE => Ok(()),
             i => Err(i),
+        }
+    }
+
+    /// Forward step of supernode `s`: solves its diagonal block for `x[s]`
+    /// and subtracts its block below from the pattern rows; rows of the top
+    /// supernodes go into `acc` when given (subtracted after the low phase).
+    unsafe fn forward(
+        &self,
+        s: usize,
+        l: *const f64,
+        x: Ptr,
+        acc: Option<&mut [f64]>,
+        tmp: &mut Vec<f64>,
+        mut par: Par,
+    ) {
+        let (ncols, nrows) = self.dims(s);
+        let len = self.val_ptr[s + 1] - self.val_ptr[s];
+        let ls = unsafe { std::slice::from_raw_parts(l.add(self.val_ptr[s]), len) };
+        let ls = MatRef::from_column_major_slice(ls, nrows, ncols);
+        let xs = unsafe { std::slice::from_raw_parts_mut(x.0.add(self.begin[s]), ncols) };
+        colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
+            ls.subrows(0, ncols),
+            MatMut::from_column_major_slice_mut(&mut xs[..], ncols, 1),
+            par.reborrow(),
+        );
+        let below = nrows - ncols;
+        if below == 0 {
+            return;
+        }
+        tmp.clear();
+        tmp.resize(below, 0.0);
+        colmat::linalg::matmul::matmul(
+            MatMut::from_column_major_slice_mut(&mut tmp[..], below, 1),
+            Accum::Replace,
+            ls.subrows(ncols, below),
+            MatRef::from_column_major_slice(&xs[..], ncols, 1),
+            1.0,
+            par.reborrow(),
+        );
+        let pattern = self.pattern(s);
+        match acc {
+            Some(acc) => {
+                for (&r, &v) in pattern.iter().zip(tmp.iter()) {
+                    if self.top_row[r] {
+                        acc[r] += v;
+                    } else {
+                        unsafe { *x.0.add(r) -= v };
+                    }
+                }
+            }
+            None => {
+                for (&r, &v) in pattern.iter().zip(tmp.iter()) {
+                    unsafe { *x.0.add(r) -= v };
+                }
+            }
+        }
+    }
+
+    /// Backward step of supernode `s`: subtracts its transposed block below
+    /// applied to the pattern rows, then solves the transposed diagonal block.
+    unsafe fn backward(&self, s: usize, l: *const f64, x: Ptr, tmp: &mut Vec<f64>, mut par: Par) {
+        let (ncols, nrows) = self.dims(s);
+        let len = self.val_ptr[s + 1] - self.val_ptr[s];
+        let ls = unsafe { std::slice::from_raw_parts(l.add(self.val_ptr[s]), len) };
+        let ls = MatRef::from_column_major_slice(ls, nrows, ncols);
+        let xs = unsafe { std::slice::from_raw_parts_mut(x.0.add(self.begin[s]), ncols) };
+        let below = nrows - ncols;
+        if below > 0 {
+            tmp.clear();
+            tmp.extend(self.pattern(s).iter().map(|&r| unsafe { *x.0.add(r) }));
+            colmat::linalg::matmul::matmul(
+                MatMut::from_column_major_slice_mut(&mut xs[..], ncols, 1),
+                Accum::Add,
+                ls.subrows(ncols, below).transpose(),
+                MatRef::from_column_major_slice(&tmp[..], below, 1),
+                -1.0,
+                par.reborrow(),
+            );
+        }
+        colmat::linalg::triangular_solve::solve_upper_triangular_in_place(
+            ls.subrows(0, ncols).transpose(),
+            MatMut::from_column_major_slice_mut(&mut xs[..], ncols, 1),
+            par.reborrow(),
+        );
+    }
+
+    /// Solves `A x = b` in place with the factor in `l_values` (from
+    /// `factor`). The low subtrees run in parallel and their contributions to
+    /// the top rows are subtracted in worker order; the top supernodes run on
+    /// a colmat team when wide. The result agrees with colmat's serial solve
+    /// to rounding (not bitwise) and is the same for a given thread count.
+    pub(crate) fn solve(&self, l_values: &[f64], b: &mut [f64]) {
+        let n = self.n;
+        let mut xv: Vec<f64> = (0..n).map(|i| b[self.fwd[i]]).collect();
+        let x = Ptr(xv.as_mut_ptr());
+        let l = l_values.as_ptr() as usize;
+        let workers = self.solve_tasks.len();
+        let pool = self
+            .pool
+            .get_or_init(|| {
+                (workers > 1)
+                    .then(|| {
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(workers)
+                            .build()
+                            .ok()
+                    })
+                    .flatten()
+            })
+            .as_ref();
+        // Runs `f(w)` for every solve worker `w`, on the pool when there is one.
+        let each_worker = |f: &(dyn Fn(usize) + Sync)| match pool {
+            Some(pool) => pool.scope(|scope| {
+                for w in 0..workers {
+                    scope.spawn(move |_| f(w));
+                }
+            }),
+            None => (0..workers).for_each(f),
+        };
+        if self.n_low > 0 {
+            let accs: Vec<std::sync::Mutex<Vec<f64>>> = (0..workers)
+                .map(|_| std::sync::Mutex::new(Vec::new()))
+                .collect();
+            each_worker(&|w| {
+                let l = l as *const f64;
+                let mut acc = vec![0.0; n];
+                let mut tmp = Vec::new();
+                for task in &self.solve_tasks[w] {
+                    for &s in task {
+                        unsafe { self.forward(s, l, x, Some(&mut acc), &mut tmp, Par::Seq) };
+                    }
+                }
+                *accs[w].lock().unwrap() = acc;
+            });
+            for acc in &accs {
+                let acc = acc.lock().unwrap();
+                for &s in &self.top_order {
+                    for r in self.begin[s]..self.begin[s + 1] {
+                        unsafe { *x.0.add(r) -= acc[r] };
+                    }
+                }
+            }
+        }
+        let big = self
+            .top_order
+            .iter()
+            .any(|&s| self.begin[s + 1] - self.begin[s] >= TEAM_MIN_COLS);
+        let top = |mut par: Par| {
+            let l = l as *const f64;
+            let mut tmp = Vec::new();
+            for &s in &self.top_order {
+                unsafe { self.forward(s, l, x, None, &mut tmp, par.reborrow()) };
+            }
+            for &s in self.top_order.iter().rev() {
+                unsafe { self.backward(s, l, x, &mut tmp, par.reborrow()) };
+            }
+        };
+        if big && workers > 1 && solve_team_enabled() {
+            colmat::team::with_team(workers, |par| top(par));
+        } else {
+            top(Par::Seq);
+        }
+        if self.n_low > 0 {
+            each_worker(&|w| {
+                let l = l as *const f64;
+                let mut tmp = Vec::new();
+                for task in &self.solve_tasks[w] {
+                    for &s in task.iter().rev() {
+                        unsafe { self.backward(s, l, x, &mut tmp, Par::Seq) };
+                    }
+                }
+            });
+        }
+        for i in 0..n {
+            b[self.fwd[i]] = xv[i];
         }
     }
 }
