@@ -985,6 +985,7 @@ impl SmallGram {
                 None => return Ok(false),
             }
         }
+        let t_form = std::time::Instant::now();
         let mut x = vec![0.0; *self.xptr.last().unwrap()];
         // Formation, over contiguous block ranges of about equal size.
         {
@@ -1012,51 +1013,64 @@ impl SmallGram {
                 });
             }
         }
+        let form_s = t_form.elapsed().as_secs_f64();
+        let t_chunks = std::time::Instant::now();
+        let chunk_max = std::sync::Mutex::new((0.0f64, 0usize));
         let x = &x;
         let missing = std::sync::atomic::AtomicBool::new(false);
         let m = *self.bounds.last().unwrap();
-        let run = |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
-            let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
-            let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
-            // On sparse storage, add into a dense scratch of the chunk's
-            // columns (rows c0..m) and gather once, when the scratch is not
-            // much larger than the updates: a search per update into a long
-            // sparse column costs far more than the update.
-            let rows = m - c0;
-            let updates: usize = panels
-                .iter()
-                .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
-                .sum();
-            if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
-                scratch.clear();
-                scratch.resize((c1 - c0) * rows, 0.0);
-                let mut dense = Chunk::Dense(
-                    c0,
-                    MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
-                );
-                self.add_panels(panels, x, &mut dense, buf, c0);
-                for j in c0..c1 {
-                    let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
-                    let Col::Sparse(prow, pval) = cols.col(j) else {
-                        unreachable!()
-                    };
-                    let mut pos = 0usize;
-                    for (i, &v) in col.iter().enumerate().skip(j - c0) {
-                        let r = i + c0;
-                        while pos < prow.len() && prow[pos] < r {
-                            pos += 1;
-                        }
-                        if pos < prow.len() && prow[pos] == r {
-                            pval[pos] += v;
-                        } else if v != 0.0 {
-                            missing.store(true, std::sync::atomic::Ordering::Relaxed);
+        let run_inner =
+            |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
+                let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
+                let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+                // On sparse storage, add into a dense scratch of the chunk's
+                // columns (rows c0..m) and gather once, when the scratch is not
+                // much larger than the updates: a search per update into a long
+                // sparse column costs far more than the update.
+                let rows = m - c0;
+                let updates: usize = panels
+                    .iter()
+                    .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                    .sum();
+                if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
+                    scratch.clear();
+                    scratch.resize((c1 - c0) * rows, 0.0);
+                    let mut dense = Chunk::Dense(
+                        c0,
+                        MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
+                    );
+                    self.add_panels(panels, x, &mut dense, buf, c0);
+                    for j in c0..c1 {
+                        let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
+                        let Col::Sparse(prow, pval) = cols.col(j) else {
+                            unreachable!()
+                        };
+                        let mut pos = 0usize;
+                        for (i, &v) in col.iter().enumerate().skip(j - c0) {
+                            let r = i + c0;
+                            while pos < prow.len() && prow[pos] < r {
+                                pos += 1;
+                            }
+                            if pos < prow.len() && prow[pos] == r {
+                                pval[pos] += v;
+                            } else if v != 0.0 {
+                                missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
+                    return;
                 }
-                return;
-            }
-            if !self.add_panels(panels, x, &mut cols, buf, 0) {
-                missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.add_panels(panels, x, &mut cols, buf, 0) {
+                    missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+        let run = |c: usize, cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
+            let t = std::time::Instant::now();
+            run_inner(c, cols, buf, scratch);
+            let e = t.elapsed().as_secs_f64();
+            let mut g = chunk_max.lock().unwrap();
+            if e > g.0 {
+                *g = (e, c);
             }
         };
         let nchunk = self.bounds.len() - 1;
@@ -1069,6 +1083,25 @@ impl SmallGram {
                 run(c, cols, &mut buf, &mut scratch);
             }
         } else {
+            // Largest first: on sparse storage a chunk's dense scratch (its
+            // columns times the rows below) can cost more than its updates.
+            // The order does not change any chunk's arithmetic.
+            let sparse = matches!(chunks.first(), Some((_, Chunk::Sparse { .. })));
+            let cost = |c: usize| {
+                let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+                let updates: usize = self.panels[self.pptr[c]..self.pptr[c + 1]]
+                    .iter()
+                    .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                    .sum();
+                let scratch = (c1 - c0) * (m - c0);
+                if sparse && scratch <= 4 * updates {
+                    updates + scratch
+                } else {
+                    updates
+                }
+            };
+            let mut chunks = chunks;
+            chunks.sort_by_cached_key(|(c, _)| (std::cmp::Reverse(cost(*c)), *c));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let chunks: Vec<_> = chunks
                 .into_iter()
@@ -1087,6 +1120,15 @@ impl SmallGram {
                     });
                 }
             });
+        }
+        if crate::prof::on() {
+            let (cmax, c) = *chunk_max.lock().unwrap();
+            eprintln!(
+                "HF_SMALLGRAM form {form_s:.4} chunks {:.4} slowest chunk {cmax:.4} (#{c} of {nchunk}, cols {}..{})",
+                t_chunks.elapsed().as_secs_f64(),
+                self.bounds[c],
+                self.bounds[c + 1]
+            );
         }
         if missing.into_inner() {
             return Err(outside_pattern());
