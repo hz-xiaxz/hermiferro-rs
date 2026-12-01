@@ -215,6 +215,7 @@ pub(crate) struct SparseSchurSolver {
     col_buf: Vec<f64>,
     factored: bool,
     threads: usize,
+    solve_par: bool,
 }
 
 impl SparseSchurSolver {
@@ -246,6 +247,19 @@ impl SparseSchurSolver {
             );
             self.factor_scratch = MemBuffer::try_new(req)
                 .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
+        }
+        // Local experiment (not for upstream): team-parallel single-RHS solves.
+        self.solve_par = self.threads > 1
+            && self.numeric.len() >= 100_000
+            && std::env::var("HF_SOLVE_PAR").as_deref() == Ok("1");
+        if self.solve_par {
+            let req = self
+                .symbolic_llt
+                .solve_in_place_scratch::<f64>(1, colmat::ParShape::team(self.threads));
+            self.solve_scratch = Mutex::new(
+                MemBuffer::try_new(req)
+                    .map_err(|_| Error::new("cannot allocate sparse Schur solve scratch"))?,
+            );
         }
         Ok(self)
     }
@@ -299,6 +313,7 @@ impl SparseSchurSolver {
             col_buf: vec![0.0; eq],
             factored: false,
             threads: 1,
+            solve_par: false,
         })
     }
 
@@ -634,12 +649,14 @@ impl SparseSchurSolver {
             .solve_scratch
             .lock()
             .map_err(|_| Error::new("sparse Schur scratch lock poisoned"))?;
-        LltRef::new(&self.symbolic_llt, &self.numeric).solve_in_place_with_conj(
-            Conj::No,
-            rhs.as_mut(),
-            Par::Seq,
-            MemStack::new(&mut scratch),
-        );
+        let llt = LltRef::new(&self.symbolic_llt, &self.numeric);
+        if self.solve_par {
+            crate::parallel::with_par(self.threads, true, |par| {
+                llt.solve_in_place_with_conj(Conj::No, rhs.as_mut(), par, MemStack::new(&mut scratch))
+            });
+        } else {
+            llt.solve_in_place_with_conj(Conj::No, rhs.as_mut(), Par::Seq, MemStack::new(&mut scratch));
+        }
         check_finite(rhs)
     }
 }
