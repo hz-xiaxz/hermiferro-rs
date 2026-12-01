@@ -413,7 +413,12 @@ impl SparseSchurSolver {
                 .solve_in_place_scratch::<f64>(block.ncols(), Par::Seq.shape());
             let mut mem = MemBuffer::try_new(req)
                 .map_err(|_| Error::new("cannot allocate sparse Schur solve scratch"))?;
-            llt.solve_in_place_with_conj(Conj::No, block.as_mut(), Par::Seq, MemStack::new(&mut mem));
+            llt.solve_in_place_with_conj(
+                Conj::No,
+                block.as_mut(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+            );
             Ok(())
         };
         if workers == 1 {

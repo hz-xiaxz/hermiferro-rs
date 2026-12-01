@@ -341,9 +341,10 @@ fn schur_log() -> bool {
 mod cost {
     //! Per-refresh time model for the storage choice. Rates refitted on
     //! 2026-12-01 to per-refresh `HF_PROF` times of pw_P2_n, pj_P2 and pw_P3_n
-    //! at 1 and 16 threads (Intel Xeon w9-3595X, 16 pinned cores; the AMD EPYC
-    //! 7742 runs on rusty agree on every choice), with the Gram kernels
-    //! (`schur::gram`) on both storages.
+    //! at 1 and 16 threads (Intel Xeon w9-3595X, 16 pinned cores), with the
+    //! Gram kernels (`schur::gram`) on both storages. Near ties are machine
+    //! dependent: pw_P2_n at 16 threads is a tie there but 15% faster dense on
+    //! an AMD EPYC 7742.
 
     /// Dense Cholesky, one thread (measured 51-53 GFlop/s; 375-670 at 16).
     const DENSE_RATE: f64 = 50e9;
