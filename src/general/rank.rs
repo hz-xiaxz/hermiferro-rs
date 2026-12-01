@@ -125,6 +125,83 @@ impl EqualityReduction {
         Ok(Some(Self::from_kept_equalities(p, independent)))
     }
 
+    /// Lower triangle of `G = E E'` for one component. Each column's entries
+    /// are sorted by local row; workers own contiguous ranges of Schur columns
+    /// cut by pair count, and every entry sums its terms in column order, so
+    /// the result does not depend on the thread count. The upper triangle stays
+    /// zero (the Cholesky reads the lower one only).
+    fn lower_gram(
+        &self,
+        columns: &[&[Coefficient]],
+        local_row: &[usize],
+        width: usize,
+        threads: usize,
+    ) -> Matrix {
+        let entries: Vec<Vec<(usize, f64)>> = columns
+            .iter()
+            .map(|terms| {
+                let mut e: Vec<_> = equality_column(&self.a, terms[0].column, self.zero_rows)
+                    .map(|(row, value)| (local_row[row], value))
+                    .collect();
+                e.sort_unstable_by_key(|&(i, _)| i);
+                e
+            })
+            .collect();
+        let mut work = vec![0usize; width];
+        for e in &entries {
+            for (p, &(j, _)) in e.iter().enumerate() {
+                work[j] += e.len() - p;
+            }
+        }
+        let total: usize = work.iter().sum();
+        let workers = if total < 1 << 20 { 1 } else { threads.clamp(1, width) };
+        let mut bounds = vec![0];
+        let mut acc = 0usize;
+        for (j, &w) in work.iter().enumerate() {
+            acc += w;
+            if bounds.len() < workers && acc * workers >= total * bounds.len() {
+                bounds.push(j + 1);
+            }
+        }
+        if *bounds.last().unwrap() != width {
+            bounds.push(width);
+        }
+        let fill = |mut block: colmat::MatMut<'_, f64>, j0: usize, j1: usize| {
+            for e in &entries {
+                let first = e.partition_point(|&(i, _)| i < j0);
+                for p in first..e.len() {
+                    let (j, vj) = e[p];
+                    if j >= j1 {
+                        break;
+                    }
+                    let column = colmat::reborrow::ReborrowMut::rb_mut(&mut block).col_mut(j - j0).try_as_col_major_mut().unwrap().as_slice_mut();
+                    for &(i, vi) in &e[p..] {
+                        column[i] += vi * vj;
+                    }
+                }
+            }
+        };
+        let mut gram = Matrix::zeros(width, width);
+        if bounds.len() <= 2 {
+            fill(gram.as_mut(), 0, width);
+            return gram;
+        }
+        let mut blocks = Vec::with_capacity(bounds.len() - 1);
+        let mut rest = gram.as_mut();
+        for w in bounds.windows(2) {
+            let (left, right) = rest.split_at_col_mut(w[1] - w[0]);
+            blocks.push((left, w[0], w[1]));
+            rest = right;
+        }
+        std::thread::scope(|scope| {
+            for (block, j0, j1) in blocks {
+                let fill = &fill;
+                scope.spawn(move || fill(block, j0, j1));
+            }
+        });
+        gram
+    }
+
     /// Shows full row rank of one component from its Gram matrix `G = E E'`
     /// before trying the larger column-pivoted QR, whose transpose copy grows
     /// with the number of columns. Cholesky of `G - GRAM_SHIFT * max(diag G) I`
@@ -151,20 +228,8 @@ impl EqualityReduction {
             return false;
         }
         let __tb = Instant::now();
-        let mut gram = Matrix::zeros(width, width);
-        let mut entries = Vec::new();
-        for terms in columns {
-            entries.clear();
-            entries.extend(
-                equality_column(&self.a, terms[0].column, self.zero_rows)
-                    .map(|(row, value)| (local_row[row], value)),
-            );
-            for &(i, vi) in &entries {
-                for &(j, vj) in &entries {
-                    gram[(i, j)] += vi * vj;
-                }
-            }
-        }
+        let gram = self.lower_gram(columns, local_row, width, threads);
+        let mut gram = gram;
         if crate::prof::on() {
             eprintln!("HF_PROF rank gram_build rows={width} {:.3}s", __tb.elapsed().as_secs_f64());
         }
@@ -270,4 +335,76 @@ fn exact_zero(terms: impl Iterator<Item = (f64, i128)>) -> Option<bool> {
         }
     }
     Some(sum == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_gram_matches_pairs_and_is_thread_independent() {
+        // 300 equality rows, 2000 columns of 40 pseudo-random rows each (plus a
+        // cone row below), enough pairs to take the threaded path.
+        let (m, n, per) = (300usize, 2000usize, 40usize);
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let (mut colptr, mut rowval, mut nzval) = (vec![0], Vec::new(), Vec::new());
+        for c in 0..n {
+            let mut rows: Vec<usize> = (0..per).map(|_| next() as usize % m).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            for r in rows {
+                rowval.push(r);
+                nzval.push((next() % 1000) as f64 / 250.0 - 2.0);
+            }
+            rowval.push(m + c);
+            nzval.push(-1.0);
+            colptr.push(rowval.len());
+        }
+        let reduction = EqualityReduction {
+            kept_rows: (0..m + n).collect(),
+            zero_rows: m,
+            a: CscMatrix { m: m + n, n, colptr, rowval, nzval },
+            b: vec![0.0; m + n],
+        };
+        // Local rows in reverse order, so the per-column sort matters.
+        let local_row: Vec<usize> = (0..m).rev().collect();
+        let terms: Vec<[Coefficient; 1]> =
+            (0..n).map(|column| [Coefficient { row: 0, column, value: 0.0 }]).collect();
+        let columns: Vec<&[Coefficient]> = terms.iter().map(|t| &t[..]).collect();
+        let serial = reduction.lower_gram(&columns, &local_row, m, 1);
+        let mut pairs = Matrix::zeros(m, m);
+        for c in 0..n {
+            let e: Vec<_> = equality_column(&reduction.a, c, m)
+                .map(|(r, v)| (local_row[r], v))
+                .collect();
+            for &(i, vi) in &e {
+                for &(j, vj) in &e {
+                    if i >= j {
+                        pairs[(i, j)] += vi * vj;
+                    }
+                }
+            }
+        }
+        for j in 0..m {
+            for i in 0..m {
+                if i >= j {
+                    assert!((serial[(i, j)] - pairs[(i, j)]).abs() <= 1e-12 * (1.0 + pairs[(i, j)].abs()));
+                } else {
+                    assert_eq!(serial[(i, j)], 0.0);
+                }
+            }
+        }
+        for threads in [2, 5, 16] {
+            let threaded = reduction.lower_gram(&columns, &local_row, m, threads);
+            for j in 0..m {
+                for i in 0..m {
+                    assert_eq!(threaded[(i, j)].to_bits(), serial[(i, j)].to_bits(), "threads={threads}");
+                }
+            }
+        }
+    }
 }
