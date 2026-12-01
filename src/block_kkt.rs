@@ -715,18 +715,22 @@ impl SchurBackend for BlockKktBackend {
                 let threads = self.threads;
                 let __t0 = std::time::Instant::now();
                 let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
-                self.assembler.assemble_sparse_parallel(
+                // A failed assembly (a Gram kernel's scaling block without a
+                // Cholesky factor) takes the same dense fallback as a failed
+                // factorization.
+                let assembled = self.assembler.assemble_sparse_parallel(
                     &st.plan,
                     &self.scaling,
                     col_ptr,
                     row_idx,
                     values,
                     threads,
-                )?;
+                );
                 crate::prof::add(crate::prof::ASSEMBLE, __t0);
                 let __t1 = std::time::Instant::now();
                 let blocks = self.scaling.blocks();
-                let factored = st.split.factorize(|b| blocks[b][(0, 0)], threads);
+                let factored =
+                    assembled.and_then(|()| st.split.factorize(|b| blocks[b][(0, 0)], threads));
                 crate::prof::add(crate::prof::FACTOR, __t1);
                 if schur_log() {
                     let t = st.split.timings;

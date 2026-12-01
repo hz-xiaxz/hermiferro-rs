@@ -136,6 +136,11 @@ pub(crate) struct SparsePlan {
     /// Use the dense path's whole-row kernel choice (`HF_SPARSE_KERNEL=dense`)
     /// instead of the per-row cost model.
     dense_kernels: bool,
+    /// Parts left to the Gram kernels (`schur::gram`), added after the column
+    /// pass: Gram blocks, the small blocks, and the long orthant columns.
+    /// `HF_SPARSE_GRAM=0` keeps them in the column pass.
+    gram: bool,
+    small_gram: bool,
 }
 
 pub struct SparseSchur {
@@ -323,7 +328,8 @@ impl DiagPart {
             .position(|r| *r == run)
             .and_then(|i| self.dense[i].as_ref())
         {
-            cols.assemble(&w, run.start, out, workers);
+            cols.assemble(&w, run.start, &[], &mut gram::Target::Dense(out), workers)
+                .expect("a dense target has no pattern to miss");
         }
         if workers <= 1 {
             self.fill_columns(&run, &w, 0, out.as_mut());
@@ -468,7 +474,11 @@ impl SmallPart {
     fn assemble_lower_any(&self, blocks: &[&Matrix], out: &mut Matrix, workers: usize) {
         if !self.gram.is_empty() {
             let ws: Vec<&Matrix> = self.block_of.iter().map(|&b| blocks[b]).collect();
-            if self.gram.assemble_lower(&ws, out, workers) {
+            if self
+                .gram
+                .assemble_lower(&ws, &mut gram::Target::Dense(out), workers)
+                .expect("a dense target has no pattern to miss")
+            {
                 return;
             }
         }
@@ -852,7 +862,7 @@ impl SparseSchur {
             let __pb = PrintBlock(index, block.side, block.rows.len(), block.singletons.len(), __t);
             if let Some(g) = self.gram.get(index).and_then(Option::as_ref)
                 && g.wanted(workers)
-                && g.assemble_lower(w, out, workers)
+                && g.assemble_lower(w, &mut gram::Target::Dense(out), workers)?
             {
                 continue;
             }
@@ -1017,7 +1027,25 @@ impl SparseSchur {
 
     /// Plan for `assemble_sparse_parallel`, leaving out the scalar blocks
     /// marked in `exclude` (indexed by block; empty excludes none).
+    /// Whether block `b` is assembled by the Gram kernel (any storage).
+    fn gram_takes(&self, b: usize) -> bool {
+        !self.diag.is_fast(b)
+            && !self.small.fast.get(b).copied().unwrap_or(false)
+            && self
+            .gram
+            .get(b)
+            .and_then(Option::as_ref)
+            .is_some_and(|g| g.wanted(1))
+    }
+
     pub(crate) fn sparse_plan(&self, exclude: &[bool]) -> Result<SparsePlan> {
+        let gram = std::env::var("HF_SPARSE_GRAM").as_deref() != Ok("0");
+        let small_gram = gram && !self.small.gram.is_empty();
+        let left_out = |b: usize| {
+            self.diag.is_fast(b)
+                || self.small.fast.get(b).copied().unwrap_or(false)
+                || (gram && self.gram_takes(b))
+        };
         let nb = self.blocks.len();
         let excluded = |b: usize| exclude.get(b).copied().unwrap_or(false);
         if !exclude.is_empty() && exclude.len() != nb {
@@ -1032,7 +1060,7 @@ impl SparseSchur {
         let mut per_row_s: Vec<Vec<(u32, u32)>> = vec![Vec::new(); m];
         let mut cost = vec![0.0f64; m];
         for (b, block) in self.blocks.iter().enumerate() {
-            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+            if left_out(b) {
                 continue;
             }
             let n_sing = block.singletons.len();
@@ -1054,12 +1082,15 @@ impl SparseSchur {
         for (j, c) in cost.iter_mut().enumerate() {
             if !self.diag.jptr.is_empty() {
                 for &(k, _, pos) in &self.diag.jent[self.diag.jptr[j]..self.diag.jptr[j + 1]] {
-                    if !diag_skip[k] {
+                    if !diag_skip[k] && !(gram && self.diag.dense_k[k]) {
                         *c += (self.diag.kptr[k + 1] - self.diag.kptr[k] - pos) as f64;
                     }
                 }
             }
-            *c += self.small.column_cost(j) + 1.0;
+            if !small_gram {
+                *c += self.small.column_cost(j);
+            }
+            *c += 1.0;
         }
         let flatten = |rows: Vec<Vec<(u32, u32)>>| {
             let mut ptr = Vec::with_capacity(m + 1);
@@ -1073,7 +1104,7 @@ impl SparseSchur {
         };
         let mut deferred = 0usize;
         for (b, block) in self.blocks.iter().enumerate() {
-            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+            if left_out(b) {
                 continue;
             }
             for (j, _) in &block.rows {
@@ -1087,6 +1118,8 @@ impl SparseSchur {
             work: cost.iter().sum(),
             m,
             dense_kernels: std::env::var("HF_SPARSE_KERNEL").as_deref() == Ok("dense"),
+            gram,
+            small_gram,
             diag_skip,
             gptr,
             gent,
@@ -1137,7 +1170,7 @@ impl SparseSchur {
                 w * w
             })
             .collect();
-        let (small_ptr, small_k) = if self.small.is_empty() {
+        let (small_ptr, small_k) = if self.small.is_empty() || plan.small_gram {
             (Vec::new(), Vec::new())
         } else {
             self.small.kernels(&blocks)
@@ -1183,7 +1216,7 @@ impl SparseSchur {
                 if !self.diag.jptr.is_empty() {
                     let d = &self.diag;
                     for &(k, a, pos) in &d.jent[d.jptr[j]..d.jptr[j + 1]] {
-                        if plan.diag_skip[k] {
+                        if plan.diag_skip[k] || (plan.gram && d.dense_k[k]) {
                             continue;
                         }
                         let s = a * hdiag[k];
@@ -1194,7 +1227,7 @@ impl SparseSchur {
                 }
                 let t1 = std::time::Instant::now();
                 tt[0] += (t1 - t0).as_secs_f64();
-                if !self.small.is_empty() {
+                if !self.small.is_empty() && !plan.small_gram {
                     self.small.fill_column(j, &small_ptr, &small_k, scratch, g);
                 }
                 let t2 = std::time::Instant::now();
@@ -1316,8 +1349,57 @@ impl SparseSchur {
         let mut tt = phase.into_inner().unwrap();
         tt[5] = t5.elapsed().as_secs_f64();
         *self.last_phase.lock().unwrap() = tt;
+        if plan.gram {
+            self.add_gram_sparse(plan, &blocks, col_ptr, row_idx, values, workers)?;
+        }
         crate::finite(values, "Schur contraction")
 
+    }
+
+    /// Adds the parts the plan leaves to the Gram kernels into the CSC values,
+    /// after the column pass: small blocks, long orthant columns of each run
+    /// (not the split-off ones), then the Gram blocks in block order. Fails if
+    /// a scaling block has no Cholesky factor; the caller then falls back to
+    /// dense storage for the refresh.
+    fn add_gram_sparse(
+        &self,
+        plan: &SparsePlan,
+        blocks: &[&Matrix],
+        col_ptr: &[usize],
+        row_idx: &[usize],
+        values: &mut [f64],
+        workers: usize,
+    ) -> Result<()> {
+        let no_factor = || Error::new("Gram Schur kernel: scaling block has no Cholesky factor");
+        let mut target = gram::Target::Sparse {
+            col_ptr,
+            row_idx,
+            values,
+        };
+        if plan.small_gram {
+            let ws: Vec<&Matrix> = self.small.block_of.iter().map(|&b| blocks[b]).collect();
+            if !self.small.gram.assemble_lower(&ws, &mut target, workers)? {
+                return Err(no_factor());
+            }
+        }
+        for (run, dense) in self.diag.runs.iter().zip(&self.diag.dense) {
+            if let Some(cols) = dense {
+                let w: Vec<f64> = run
+                    .clone()
+                    .map(|k| blocks[self.diag.block_of[k]][(0, 0)])
+                    .collect();
+                cols.assemble(&w, run.start, &plan.diag_skip, &mut target, workers)?;
+            }
+        }
+        for (b, g) in self.gram.iter().enumerate() {
+            if let Some(g) = g
+                && self.gram_takes(b)
+                && !g.assemble_lower(blocks[b], &mut target, workers)?
+            {
+                return Err(no_factor());
+            }
+        }
+        Ok(())
     }
 
     /// Serial reference: assemble directly into a sparse lower-triangle Schur
