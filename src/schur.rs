@@ -114,6 +114,8 @@ impl RowKernel {
 }
 /// Column-parallel sparse assembly plan (see `SparseSchur::sparse_plan`).
 pub(crate) struct SparsePlan {
+    /// Total estimated assembly work (`cost` summed).
+    pub(crate) work: f64,
     m: usize,
     /// Per `DiagPart` coordinate: left out (split off as a dense column).
     diag_skip: Vec<bool>,
@@ -967,6 +969,7 @@ impl SparseSchur {
         let (gptr, gent) = flatten(per_row_g);
         let (sptr, sent) = flatten(per_row_s);
         Ok(SparsePlan {
+            work: cost.iter().sum(),
             m,
             dense_kernels: std::env::var("HF_SPARSE_KERNEL").as_deref() == Ok("dense"),
             diag_skip,

@@ -206,36 +206,48 @@ fn schur_log() -> bool {
 }
 
 /// Per-refresh cost model, in seconds on one core of the reference machine
-/// (AMD EPYC 7742), for choosing dense or sparse storage. Rates are per flop
-/// with `m^3 / 3` flops for a dense Cholesky.
+/// (AMD EPYC 7742), for choosing dense or sparse storage. Factor rates are per
+/// flop with `m^3 / 3` flops for a dense Cholesky; assembly is the estimated
+/// kernel work of `SparseSchur::sparse_plan`. Calibrated on three bootstrap
+/// SDPs (m = 3845..10121) at 1 and 16 threads.
 mod cost {
     /// Dense Cholesky.
-    const DENSE_RATE: f64 = 45e9;
+    const DENSE_RATE: f64 = 37e9;
     /// Supernodal sparse Cholesky and multi-RHS solves.
-    const SPARSE_RATE: f64 = 15e9;
+    const SPARSE_RATE: f64 = 25e9;
     /// Single right-hand-side triangular solves (memory bound).
     const SOLVE_RATE: f64 = 2e9;
     /// Schur solves per refresh: about four KKT solves with refinement.
     const SOLVES: f64 = 9.0;
+    /// Assembly work units per second.
+    const ASM_RATE: f64 = 0.7e9;
+    /// Column-at-a-time sparse assembly versus the dense path, one thread.
+    const SPARSE_ASM_PENALTY: f64 = 1.25;
 
-    fn dense_speedup(threads: usize) -> f64 {
-        1.0 + 0.55 * (threads.max(1) - 1) as f64
+    fn speedup(per_thread: f64, threads: usize) -> f64 {
+        1.0 + per_thread * (threads.max(1) - 1) as f64
     }
 
-    fn sparse_speedup(threads: usize) -> f64 {
-        1.0 + 0.12 * (threads.max(1) - 1) as f64
-    }
-
-    pub(super) fn dense(m: usize, threads: usize) -> f64 {
+    pub(super) fn dense(m: usize, asm_work: f64, threads: usize) -> f64 {
         let m = m as f64;
-        m * m * m / 3.0 / (DENSE_RATE * dense_speedup(threads)) + SOLVES * 2.0 * m * m / SOLVE_RATE
+        asm_work / (ASM_RATE * speedup(0.2, threads))
+            + m * m * m / 3.0 / (DENSE_RATE * speedup(0.4, threads))
+            + SOLVES * 2.0 * m * m / SOLVE_RATE
     }
 
     /// `flops` and `nnz_l` of the sparse factor, `k` split-off columns.
-    pub(super) fn sparse(m: usize, flops: f64, nnz_l: f64, k: usize, threads: usize) -> f64 {
+    pub(super) fn sparse(
+        m: usize,
+        asm_work: f64,
+        flops: f64,
+        nnz_l: f64,
+        k: usize,
+        threads: usize,
+    ) -> f64 {
         let (m, k) = (m as f64, k as f64);
-        let rate = SPARSE_RATE * sparse_speedup(threads);
-        flops / rate
+        let rate = SPARSE_RATE * speedup(0.18, threads);
+        SPARSE_ASM_PENALTY * asm_work / (ASM_RATE * speedup(0.5, threads))
+            + flops / rate
             + 4.0 * k * nnz_l / rate
             + 2.0 * m * k * k / rate
             + SOLVES * (4.0 * nnz_l + 4.0 * m * k) / SOLVE_RATE
@@ -246,7 +258,7 @@ mod cost {
 /// while the dense matrix fits.
 const SPARSE_MIN_ROWS: usize = 128;
 /// Sparse must be predicted this much faster than dense to be chosen.
-const SPARSE_MARGIN: f64 = 0.8;
+const SPARSE_MARGIN: f64 = 0.9;
 /// Candidate numbers of split-off dense columns.
 const DENSE_COL_CANDIDATES: [usize; 12] = [0, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256];
 
@@ -280,7 +292,8 @@ fn select_sparse(
     let dense_lower = eq.saturating_mul(eq + 1) / 2;
     // Patterns denser than this cannot win against dense storage.
     let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
-    let dense_cost = cost::dense(eq, threads);
+    let asm_work = assembler.sparse_plan(&[]).map(|p| p.work).ok()?;
+    let dense_cost = cost::dense(eq, asm_work, threads);
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
     let mut worse = 0;
@@ -301,6 +314,7 @@ fn select_sparse(
         drop(col_rows);
         let predicted = cost::sparse(
             eq,
+            asm_work,
             analysis.factor_flops(),
             analysis.solve_nnz(),
             k,
@@ -334,7 +348,7 @@ fn select_sparse(
     };
     if schur_log() {
         eprintln!(
-            "HF_SCHUR choice: {} (k={k}, sparse {predicted:.4}s vs dense {dense_cost:.4}s per refresh, threads {threads}, analysis {:.2}s)",
+            "HF_SCHUR choice: {} (k={k}, sparse {predicted:.4}s vs dense {dense_cost:.4}s per refresh, assembly work {asm_work:.3e}, threads {threads}, analysis {:.2}s)",
             if chosen { "sparse" } else { "dense" },
             started.elapsed().as_secs_f64()
         );
