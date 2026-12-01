@@ -58,7 +58,10 @@ impl Col<'_> {
                     }
                     if pos < rows.len() && rows[pos] == r {
                         vals[pos] += v;
-                    } else {
+                    } else if v != 0.0 {
+                        if std::env::var_os("HF_GRAM_DEBUG").is_some() {
+                            eprintln!("HF_GRAM outside pattern: row {r} value {v:e}");
+                        }
                         ok = false;
                     }
                 }
@@ -1076,7 +1079,10 @@ mod tests {
 
     /// One run of 300 1x1 blocks over 200 rows: 40 long columns (150 rows)
     /// taken by the dense split, the rest short.
-    fn orthant_fixture() -> (SparseSchur, PsdBlockDiagonal) {
+    /// With `halves`, every column draws its rows from one half of the rows,
+    /// so the dense split's union product has structural zeros (pairs across
+    /// the halves) that lie outside the sparse pattern.
+    fn orthant_fixture(halves: bool) -> (SparseSchur, PsdBlockDiagonal) {
         let (m, n) = (200usize, 300usize);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
@@ -1092,12 +1098,20 @@ mod tests {
             value: Vec::new(),
         };
         for col in 0..n {
-            let len = if col % 7 == 3 && col < 7 * 40 {
-                150
-            } else {
-                1 + (next() % 12) as usize
+            let long = col % 7 == 3 && col < 7 * 40;
+            let len = match (long, halves) {
+                (true, false) => 150,
+                (true, true) => 400,
+                (false, _) => 1 + (next() % 12) as usize,
             };
-            let mut rows: Vec<usize> = (0..len).map(|_| (next() % m as u64) as usize).collect();
+            let (lo, span) = if halves {
+                ((col / 7) % 2 * (m / 2), m / 2)
+            } else {
+                (0, m)
+            };
+            let mut rows: Vec<usize> = (0..len)
+                .map(|_| lo + (next() % span as u64) as usize)
+                .collect();
             rows.sort_unstable();
             rows.dedup();
             for r in rows {
@@ -1139,7 +1153,7 @@ mod tests {
     fn dense_orthant_columns_match_reference_and_every_thread_count() {
         // One run of 300 1x1 blocks over 200 rows: 40 long columns (150 rows)
         // taken by the dense split, the rest short.
-        let (kernel, s) = orthant_fixture();
+        let (kernel, s) = orthant_fixture(false);
         let m = kernel.m;
         let mut reference = Matrix::zeros(m, m);
         kernel.assemble_blocks_into(&s, &mut reference).unwrap();
@@ -1173,21 +1187,23 @@ mod tests {
 
     #[test]
     fn sparse_assembly_with_dense_orthant_columns_matches_dense() {
-        let (kernel, s) = orthant_fixture();
-        let dense: Vec<usize> = kernel
-            .diag
-            .dense
-            .iter()
-            .flatten()
-            .flat_map(|d| d.ks.clone())
-            .collect();
-        // Split two of the long columns off the sparse Schur (Woodbury), and none.
-        let split: Vec<usize> = dense[..2]
-            .iter()
-            .map(|&k| kernel.diag.block_of[k])
-            .collect();
-        check_sparse_matches_dense(&kernel, &s, &[]);
-        check_sparse_matches_dense(&kernel, &s, &split);
+        for halves in [false, true] {
+            let (kernel, s) = orthant_fixture(halves);
+            let dense: Vec<usize> = kernel
+                .diag
+                .dense
+                .iter()
+                .flatten()
+                .flat_map(|d| d.ks.clone())
+                .collect();
+            // Split two of the long columns off the sparse Schur (Woodbury), and none.
+            let split: Vec<usize> = dense[..2]
+                .iter()
+                .map(|&k| kernel.diag.block_of[k])
+                .collect();
+            check_sparse_matches_dense(&kernel, &s, &[]);
+            check_sparse_matches_dense(&kernel, &s, &split);
+        }
     }
 
     #[test]
