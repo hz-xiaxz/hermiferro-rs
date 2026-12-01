@@ -800,8 +800,8 @@ impl SchurBackend for BlockKktBackend {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
                     eprintln!(
-                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3}",
-                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6]
+                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3} fill_wall {:.3}",
+                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[7]
                     );
                     eprintln!(
                         "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} {}",

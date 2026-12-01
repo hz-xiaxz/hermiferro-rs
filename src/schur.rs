@@ -147,7 +147,7 @@ pub struct SparseSchur {
     /// Seconds per phase of the last sparse assembly, summed over workers:
     /// scalar, small, singleton, general rows, gather, deferred (serial),
     /// Gram parts (`add_gram_sparse`, wall time).
-    pub(crate) last_phase: std::sync::Mutex<[f64; 7]>,
+    pub(crate) last_phase: std::sync::Mutex<[f64; 8]>,
     m: usize,
     blocks: Vec<Block>,
     diag: DiagPart,
@@ -909,7 +909,7 @@ impl SparseSchur {
         crate::prof::mark("asm_new:rows");
         let blocks = build_blocks(rows, &form.blocks, threads);
         let mut schur = Self {
-            last_phase: std::sync::Mutex::new([0.0; 7]),
+            last_phase: std::sync::Mutex::new([0.0; 8]),
             m,
             blocks,
             diag: DiagPart::default(),
@@ -1529,6 +1529,7 @@ impl SparseSchur {
                 *a += b;
             }
         };
+        let t_fill = std::time::Instant::now();
         if workers == 1 || chunks.len() <= 1 {
             run_worker();
         } else {
@@ -1538,6 +1539,7 @@ impl SparseSchur {
                 }
             });
         }
+        let fill_wall = t_fill.elapsed().as_secs_f64();
         drop(chunks);
         // Chunks hold increasing column ranges and each lists its entries in
         // column order, so this order does not depend on the thread count.
@@ -1548,7 +1550,7 @@ impl SparseSchur {
             .collect();
         add_deferred(lists, &bounds, col_ptr, row_idx, values, workers)?;
         let tt = phase.into_inner().unwrap();
-        let mut ph = [0.0; 7];
+        let mut ph = [0.0; 8];
         ph[..6].copy_from_slice(&tt);
         ph[5] = t5.elapsed().as_secs_f64();
         let t6 = std::time::Instant::now();
@@ -1556,6 +1558,7 @@ impl SparseSchur {
             self.add_gram_sparse(plan, &blocks, col_ptr, row_idx, values, workers)?;
         }
         ph[6] = t6.elapsed().as_secs_f64();
+        ph[7] = fill_wall;
         *self.last_phase.lock().unwrap() = ph;
         crate::finite(values, "Schur contraction")
     }
@@ -1595,13 +1598,17 @@ impl SparseSchur {
                 cols.assemble(&w, run.start, &plan.diag_skip, &mut target, workers)?;
             }
         }
-        for (b, g) in self.gram.iter().enumerate() {
-            if let Some(g) = g
-                && self.gram_takes(b)
-                && !g.assemble_lower(blocks[b], &mut target, workers)?
-            {
-                return Err(no_factor());
-            }
+        let grams: Vec<_> = self
+            .gram
+            .iter()
+            .enumerate()
+            .filter_map(|(b, g)| match g {
+                Some(g) if self.gram_takes(b) => Some((g, blocks[b])),
+                _ => None,
+            })
+            .collect();
+        if !grams.is_empty() && !gram::assemble_blocks_lower(&grams, &mut target, workers)? {
+            return Err(no_factor());
         }
         Ok(())
     }
