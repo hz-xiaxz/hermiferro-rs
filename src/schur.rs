@@ -103,6 +103,204 @@ impl RowKernel {
 pub struct SparseSchur {
     m: usize,
     blocks: Vec<Block>,
+    diag: DiagPart,
+}
+
+/// The 1x1 blocks (scalar or orthant coordinates). Their lower Schur
+/// contribution is A' D A with D diagonal. A large run of consecutive 1x1
+/// blocks is assembled one Schur column at a time, so writes stay inside that
+/// column and columns run in parallel; a small run keeps the per-block pair loop.
+///
+/// Each run is assembled at the position of its first block, and each entry
+/// receives the same products, `(a_i a_j) w w`, in the same block order as the
+/// per-block pair loop. The lower triangle is therefore bitwise identical to
+/// that loop for every thread count.
+#[derive(Default)]
+struct DiagPart {
+    /// Whether block `b` is assembled here.
+    fast: Vec<bool>,
+    /// Block index of each local coordinate `k`, in increasing order.
+    block_of: Vec<usize>,
+    /// CSC over local coordinates: sorted equality rows and coefficients.
+    kptr: Vec<usize>,
+    krow: Vec<usize>,
+    kval: Vec<f64>,
+    /// Per equality row `j`: `(k, a_jk, position of j in coordinate k's list)`,
+    /// in increasing `k`.
+    jptr: Vec<usize>,
+    jent: Vec<(usize, f64, usize)>,
+    /// Maximal ranges of local coordinates whose blocks are consecutive.
+    runs: Vec<std::ops::Range<usize>>,
+}
+
+impl DiagPart {
+    /// Below this many lower-triangle products a run uses the pair loop.
+    const COLUMN_MIN_WORK: usize = 1 << 16;
+
+    fn new(m: usize, blocks: &[Block]) -> Self {
+        let mut d = DiagPart {
+            fast: vec![false; blocks.len()],
+            kptr: vec![0],
+            ..Default::default()
+        };
+        let mut per_row: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); m];
+        for (b, block) in blocks.iter().enumerate() {
+            if block.side != 1
+                || !block.singletons.is_empty()
+                || block.rows.iter().any(|(_, e)| e.len() != 1)
+            {
+                continue;
+            }
+            d.fast[b] = true;
+            let k = d.block_of.len();
+            if k == 0 || d.block_of[k - 1] + 1 != b {
+                d.runs.push(k..k);
+            }
+            d.runs.last_mut().unwrap().end = k + 1;
+            d.block_of.push(b);
+            for (pos, (j, e)) in block.rows.iter().enumerate() {
+                per_row[*j].push((k, e[0].value, pos));
+                d.krow.push(*j);
+                d.kval.push(e[0].value);
+            }
+            d.kptr.push(d.krow.len());
+        }
+        if d.block_of.is_empty() {
+            return DiagPart::default();
+        }
+        d.jptr.push(0);
+        for r in per_row {
+            d.jent.extend(r);
+            d.jptr.push(d.jent.len());
+        }
+        d
+    }
+
+    fn is_fast(&self, block: usize) -> bool {
+        self.fast.get(block).copied().unwrap_or(false)
+    }
+
+    /// The run whose first block is `block`, if any.
+    fn run_starting_at(&self, block: usize) -> Option<std::ops::Range<usize>> {
+        self.runs
+            .binary_search_by_key(&block, |run| self.block_of[run.start])
+            .ok()
+            .map(|i| self.runs[i].clone())
+    }
+
+    /// Run entries of Schur column `j`: `(k, a_jk, position)` with `k` in `run`.
+    fn column_entries(
+        &self,
+        run: &std::ops::Range<usize>,
+        j: usize,
+    ) -> impl Iterator<Item = &(usize, f64, usize)> {
+        let entries = &self.jent[self.jptr[j]..self.jptr[j + 1]];
+        let first = entries.partition_point(|e| e.0 < run.start);
+        entries[first..].iter().take_while(|e| e.0 < run.end)
+    }
+
+    fn fill_columns(
+        &self,
+        run: &std::ops::Range<usize>,
+        w: &[f64],
+        j0: usize,
+        mut cols: MatMut<'_, f64>,
+    ) {
+        for c in 0..cols.ncols() {
+            let j = j0 + c;
+            let col = cols
+                .as_mut()
+                .col_mut(c)
+                .try_as_col_major_mut()
+                .unwrap()
+                .as_slice_mut();
+            for &(k, a, pos) in self.column_entries(run, j) {
+                let wk = w[k - run.start];
+                for t in self.kptr[k] + pos..self.kptr[k + 1] {
+                    // Same operands and order as the pair loop's (true, true) case.
+                    col[self.krow[t]] += self.kval[t] * a * wk * wk;
+                }
+            }
+        }
+    }
+
+    /// Adds the lower triangle of one run's A' D A into `out`, with D_k = w_k^2.
+    fn assemble_run(
+        &self,
+        run: std::ops::Range<usize>,
+        blocks: &[&Matrix],
+        out: &mut Matrix,
+        workers: usize,
+    ) {
+        let w: Vec<f64> = run
+            .clone()
+            .map(|k| blocks[self.block_of[k]][(0, 0)])
+            .collect();
+        let work: usize = run
+            .clone()
+            .map(|k| {
+                let n = self.kptr[k + 1] - self.kptr[k];
+                n * (n + 1) / 2
+            })
+            .sum();
+        if work < Self::COLUMN_MIN_WORK {
+            for k in run.clone() {
+                let wk = w[k - run.start];
+                for p in self.kptr[k]..self.kptr[k + 1] {
+                    let (i, a) = (self.krow[p], self.kval[p]);
+                    for q in self.kptr[k]..=p {
+                        out[(i, self.krow[q])] += a * self.kval[q] * wk * wk;
+                    }
+                }
+            }
+            return;
+        }
+        if workers <= 1 {
+            self.fill_columns(&run, &w, 0, out.as_mut());
+            return;
+        }
+        // Several chunks of roughly equal cost per worker, handed out dynamically.
+        let m = out.nrows();
+        let cost: Vec<usize> = (0..m)
+            .map(|j| {
+                self.column_entries(&run, j)
+                    .map(|&(k, _, pos)| self.kptr[k + 1] - self.kptr[k] - pos)
+                    .sum()
+            })
+            .collect();
+        let nchunk = workers * 4;
+        let mut bounds = vec![0usize];
+        let mut acc = 0usize;
+        for (j, &c) in cost.iter().enumerate() {
+            acc += c;
+            if bounds.len() < nchunk && acc * nchunk >= work * bounds.len() {
+                bounds.push(j + 1);
+            }
+        }
+        if bounds.last() != Some(&m) {
+            bounds.push(m);
+        }
+        let mut chunks = Vec::with_capacity(bounds.len() - 1);
+        let mut rem = out.as_mut();
+        for edge in bounds.windows(2) {
+            let (left, right) = rem.split_at_col_mut(edge[1] - edge[0]);
+            chunks.push(std::sync::Mutex::new(Some((edge[0], left))));
+            rem = right;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(chunks.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(i) else { break };
+                        let (j0, cols) = chunk.lock().unwrap().take().unwrap();
+                        self.fill_columns(&run, &w, j0, cols);
+                    }
+                });
+            }
+        });
+    }
 }
 impl SparseSchur {
     pub fn new(form: &BlockPsdEquality) -> Result<Self> {
@@ -145,7 +343,7 @@ impl SparseSchur {
                 value: v,
             });
         }
-        Ok(Self {
+        let mut schur = Self {
             m,
             blocks: rows
                 .into_iter()
@@ -224,7 +422,10 @@ impl SparseSchur {
                     }
                 })
                 .collect(),
-        })
+            diag: DiagPart::default(),
+        };
+        schur.diag = DiagPart::new(m, &schur.blocks);
+        Ok(schur)
     }
     /// Allocate and assemble the full symmetric Schur matrix under `max_bytes`.
     pub fn assemble_blocks(&self, scaling: &PsdBlockDiagonal, max_bytes: usize) -> Result<Matrix> {
@@ -293,7 +494,13 @@ impl SparseSchur {
             out.col_as_slice_mut(j)[j..].fill(0.0);
         }
         let workers = threads.max(1);
-        for (block, &w) in self.blocks.iter().zip(blocks) {
+        for (index, (block, &w)) in self.blocks.iter().zip(blocks).enumerate() {
+            if self.diag.is_fast(index) {
+                if let Some(run) = self.diag.run_starting_at(index) {
+                    self.diag.assemble_run(run, blocks, out, workers);
+                }
+                continue;
+            }
             let n_sing = block.singletons.len();
             if workers > 1 && n_sing >= 128 {
                 let mut rem = out.as_mut();
@@ -1319,6 +1526,127 @@ mod lower_tests {
                         );
                     } else {
                         assert_eq!(lower[(i, j)].to_bits(), poison.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gram blocks of the given sides plus pseudo-random sparse rows; every
+    /// scaling block gets a distinct SPD value.
+    fn diag_fixture(blocks: &[usize], m: usize) -> (BlockPsdEquality, PsdBlockDiagonal) {
+        let ncols: usize = blocks.iter().map(|&n| n * (n + 1) / 2).sum();
+        let mut b_matrix = crate::SparseCoo {
+            shape: [m, ncols],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for col in 0..ncols {
+            for row in 0..m {
+                let h = (row * 2_654_435_761 + col * 40_503 + 17) % 97;
+                if h < 25 {
+                    b_matrix.row.push(row);
+                    b_matrix.col.push(col);
+                    b_matrix.value.push((h as f64 - 12.) / 7.);
+                }
+            }
+        }
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.; m],
+            c: vec![0.; ncols],
+            scales: crate::expected_scales(blocks, ncols).unwrap(),
+            blocks: blocks.to_vec(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let mut scaling = PsdBlockDiagonal::identity(blocks).unwrap();
+        for (b, &n) in blocks.iter().enumerate() {
+            let values: Vec<_> = (0..n * n)
+                .map(|t| {
+                    let (i, j) = (t % n, t / n);
+                    let off = 0.1 / (1 + i + j) as f64;
+                    if i == j {
+                        0.4 + (b % 11) as f64 / 7. + off
+                    } else {
+                        off
+                    }
+                })
+                .collect();
+            scaling.set_block_column_major(b, &values).unwrap();
+        }
+        (form, scaling)
+    }
+
+    #[test]
+    fn scalar_block_assembly_matches_pair_loop_at_every_thread_count() {
+        let m = 120;
+        // One run of 1x1 blocks between Gram blocks, and four runs separated by
+        // Gram blocks, mixing column-assembled (large) and pair-loop (small) runs.
+        let contiguous: Vec<usize> = [vec![3], vec![1; 400], vec![4, 2]].concat();
+        let mixed: Vec<usize> = [
+            vec![1; 200],
+            vec![3],
+            vec![1; 5],
+            vec![2],
+            vec![1; 250],
+            vec![4],
+            vec![1; 3],
+        ]
+        .concat();
+        for (blocks, runs) in [(contiguous, 1), (mixed, 4)] {
+            let (form, scaling) = diag_fixture(&blocks, m);
+            let kernel = SparseSchur::new(&form).unwrap();
+            let diag = &kernel.diag;
+            assert_eq!(
+                diag.block_of.len(),
+                blocks.iter().filter(|&&n| n == 1).count()
+            );
+            assert_eq!(diag.runs.len(), runs);
+            let work = |run: &std::ops::Range<usize>| {
+                run.clone()
+                    .map(|k| {
+                        (diag.kptr[k + 1] - diag.kptr[k]) * (diag.kptr[k + 1] - diag.kptr[k] + 1)
+                            / 2
+                    })
+                    .sum::<usize>()
+            };
+            // The column split (threaded or not) is exercised; so is the pair loop
+            // when there are several runs.
+            assert!(
+                diag.runs
+                    .iter()
+                    .any(|r| work(r) >= DiagPart::COLUMN_MIN_WORK)
+            );
+            assert_eq!(
+                diag.runs
+                    .iter()
+                    .any(|r| work(r) < DiagPart::COLUMN_MIN_WORK),
+                runs > 1
+            );
+            let mut reference = Matrix::zeros(m, m);
+            kernel
+                .assemble_blocks_into(&scaling, &mut reference)
+                .unwrap();
+            let poison = f64::from_bits(0x7ff8_0000_0000_0077);
+            for threads in [1usize, 3, 8] {
+                let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { 5. });
+                kernel
+                    .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
+                    .unwrap();
+                for j in 0..m {
+                    for i in 0..m {
+                        let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
+                        if i < j {
+                            assert_eq!(actual.to_bits(), poison.to_bits(), "upper was touched");
+                        } else {
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "threads={threads} ({i},{j}): {actual} vs {expected}"
+                            );
+                        }
                     }
                 }
             }

@@ -330,7 +330,10 @@ impl SchurBackend for BlockKktBackend {
                 )?;
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SpdFactor::from_checked_lower_owned(schur)?);
+                    *factor = Some(SpdFactor::from_checked_lower_owned_par(
+                        schur,
+                        self.threads,
+                    )?);
                 }
             }
             SchurStorage::Sparse(sparse) => {
