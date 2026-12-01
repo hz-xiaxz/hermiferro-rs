@@ -414,6 +414,8 @@ const SPARSE_MIN_ROWS: usize = 128;
 /// Sparse must be predicted this much faster than dense to be chosen.
 const SPARSE_MARGIN: f64 = 0.9;
 /// Candidate numbers of split-off dense columns.
+/// Candidates evaluated at once by `select_sparse`.
+const CANDIDATE_WAVE: usize = 6;
 const DENSE_COL_CANDIDATES: [usize; 12] = [0, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256];
 
 /// Chooses sparse storage and its dense columns, or `None` for dense.
@@ -461,7 +463,10 @@ fn select_sparse(
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
     let mut worse = 0;
-    for &k in &ks {
+    // Each candidate's pattern and symbolic analysis is serial; evaluate a few
+    // at once and apply the stopping rule in candidate order, so the choice
+    // is the same as one at a time.
+    let evaluate = |k: usize| -> Option<(SparseAnalysis, f64)> {
         let mut exclude = vec![false; nblocks];
         for &(b, _) in &scalars[..k] {
             exclude[b] = true;
@@ -470,11 +475,9 @@ fn select_sparse(
             if schur_log() {
                 eprintln!("HF_SCHUR candidate k={k}: pattern too dense");
             }
-            continue;
+            return None;
         };
-        let Ok(analysis) = SparseAnalysis::new(eq, &col_rows) else {
-            continue;
-        };
+        let analysis = SparseAnalysis::new(eq, &col_rows).ok()?;
         drop(col_rows);
         let predicted = cost::sparse(
             eq,
@@ -485,24 +488,44 @@ fn select_sparse(
             k,
             threads,
         );
-        if schur_log() {
-            eprintln!(
-                "HF_SCHUR candidate k={k} nnz(M_s)={} nnz(L)={} flops={:.3e} predicted={:.4}s (dense {:.4}s) t={:.2}s",
-                analysis.nnz_a(),
-                analysis.nnz_l(),
-                analysis.factor_flops(),
-                predicted,
-                dense_cost,
-                started.elapsed().as_secs_f64()
-            );
-        }
-        if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
-            best = Some((predicted, k, analysis));
-            worse = 0;
+        Some((analysis, predicted))
+    };
+    let wave = threads.clamp(1, CANDIDATE_WAVE);
+    'waves: for group in ks.chunks(wave) {
+        let results: Vec<_> = if group.len() == 1 {
+            vec![evaluate(group[0])]
         } else {
-            worse += 1;
-            if worse >= 2 {
-                break;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = group
+                    .iter()
+                    .map(|&k| scope.spawn(move || evaluate(k)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        for (&k, result) in group.iter().zip(results) {
+            let Some((analysis, predicted)) = result else {
+                continue;
+            };
+            if schur_log() {
+                eprintln!(
+                    "HF_SCHUR candidate k={k} nnz(M_s)={} nnz(L)={} flops={:.3e} predicted={:.4}s (dense {:.4}s) t={:.2}s",
+                    analysis.nnz_a(),
+                    analysis.nnz_l(),
+                    analysis.factor_flops(),
+                    predicted,
+                    dense_cost,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
+                best = Some((predicted, k, analysis));
+                worse = 0;
+            } else {
+                worse += 1;
+                if worse >= 2 {
+                    break 'waves;
+                }
             }
         }
     }
@@ -590,7 +613,7 @@ impl BlockKktBackend {
         };
         let scaling = PsdBlockDiagonal::identity(&layout.sides)?;
         crate::prof::mark("setup:form_done");
-        let assembler = SparseSchur::new(&form)?;
+        let assembler = SparseSchur::new_threaded(&form, threads)?;
         crate::prof::mark("setup:assembler_done");
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;

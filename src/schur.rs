@@ -638,8 +638,235 @@ impl SmallPart {
         });
     }
 }
+/// Groups one block's `(equality row, entry)` list by row and builds its
+/// kernels; `rows` is in input order.
+fn build_block(mut rows: Vec<(usize, Entry)>, side: usize) -> Block {
+    rows.sort_by_key(|&(row, _)| row);
+    let mut grouped: Vec<(usize, Vec<Entry>)> = Vec::new();
+    for (row, entry) in rows {
+        match grouped.last_mut() {
+            Some((r, entries)) if *r == row => entries.push(entry),
+            _ => grouped.push((row, vec![entry])),
+        }
+    }
+    let rows = grouped;
+    let mut general = Vec::new();
+    let mut singletons = Vec::new();
+    let mut bucket_map: Vec<(Vec<usize>, Vec<usize>, Vec<f64>)> = (0..side)
+        .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+        .collect();
+    for (index, entries) in rows {
+        if entries.len() == 1 && entries[0].row != entries[0].col {
+            let e = entries[0].clone();
+            let b = &mut bucket_map[e.col];
+            b.0.push(index);
+            b.1.push(e.row);
+            b.2.push(e.value);
+            singletons.push((index, e));
+        } else {
+            general.push((index, entries));
+        }
+    }
+    let sing_buckets = bucket_map
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (rs, _, _))| !rs.is_empty())
+        .map(|(col, (rows, r, val))| ColBucket { col, rows, r, val })
+        .collect();
+    let mut seen = vec![false; side];
+    let touched: Vec<Vec<usize>> = general
+        .iter()
+        .map(|(_, entries)| {
+            // First-appearance order, as the serial dense GEMM
+            // builds it, so threaded assembly is bitwise equal.
+            let mut indices: Vec<usize> = Vec::new();
+            for index in entries.iter().flat_map(|e| [e.row, e.col]) {
+                if !seen[index] {
+                    seen[index] = true;
+                    indices.push(index);
+                }
+            }
+            for &index in &indices {
+                seen[index] = false;
+            }
+            indices
+        })
+        .collect();
+    let mut targets = singletons.len() + general.iter().map(|(_, e)| e.len()).sum::<usize>();
+    let kernels = general
+        .iter()
+        .zip(&touched)
+        .map(|((_, entries), touched)| {
+            let kernel = RowKernel::choose(side, entries.len(), touched.len(), targets);
+            targets -= entries.len();
+            kernel
+        })
+        .collect();
+    let dense_kernel = if !general.is_empty()
+        && side >= SMALL_BLOCK_SIDE
+        && singletons.len() + general.len() >= DENSE_GEMM_MIN_ROWS
+    {
+        RowKernel::Gemm
+    } else {
+        RowKernel::Pairs
+    };
+    Block {
+        side,
+        dense_kernel,
+        rows: general,
+        singletons,
+        sing_buckets,
+        touched,
+        kernels,
+    }
+}
+
+/// `build_block` over all blocks, split into contiguous runs of about equal
+/// entry counts across `threads`; the result does not depend on `threads`.
+fn build_blocks(rows: Vec<Vec<(usize, Entry)>>, sides: &[usize], threads: usize) -> Vec<Block> {
+    let total: usize = rows.iter().map(Vec::len).sum();
+    let workers = threads.max(1).min(rows.len().max(1));
+    if workers == 1 || total < 1 << 16 {
+        return rows
+            .into_iter()
+            .zip(sides)
+            .map(|(rows, &side)| build_block(rows, side))
+            .collect();
+    }
+    let nchunk = 4 * workers;
+    let mut runs: Vec<Vec<(Vec<(usize, Entry)>, usize)>> = vec![Vec::new()];
+    let mut acc = 0usize;
+    for (list, &side) in rows.into_iter().zip(sides) {
+        acc += list.len();
+        runs.last_mut().unwrap().push((list, side));
+        if runs.len() < nchunk && acc * nchunk >= total * runs.len() {
+            runs.push(Vec::new());
+        }
+    }
+    let slots: Vec<_> = runs
+        .into_iter()
+        .map(|run| std::sync::Mutex::new((Some(run), Vec::new())))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else { break };
+                    let run = slot.lock().unwrap().0.take().unwrap();
+                    let built: Vec<Block> = run
+                        .into_iter()
+                        .map(|(list, side)| build_block(list, side))
+                        .collect();
+                    slot.lock().unwrap().1 = built;
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .flat_map(|slot| slot.into_inner().unwrap().1)
+        .collect()
+}
+
+/// Adds the deferred lower-triangle entries `(i, j, value)` (column `i`, row
+/// `j > i`) from each column chunk's list. Every value receives its additions
+/// in list order, chunk by chunk, so the sums are the same on any number of
+/// threads: with several workers, each list is first split by destination
+/// chunk (keeping its order), then each destination chunk applies its parts
+/// in chunk order.
+fn add_deferred(
+    lists: Vec<Vec<(usize, usize, f64)>>,
+    bounds: &[usize],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &mut [f64],
+    workers: usize,
+) -> Result<()> {
+    let outside = || Error::new("sparse Schur entry outside symbolic pattern");
+    let nch = bounds.len() - 1;
+    let total: usize = lists.iter().map(Vec::len).sum();
+    if workers <= 1 || nch <= 1 || total < DEFERRED_PAR_MIN {
+        for list in lists {
+            for (i, j, value) in list {
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                let pos = rows.binary_search(&j).map_err(|_| outside())?;
+                values[col_ptr[i] + pos] += value;
+            }
+        }
+        return Ok(());
+    }
+    let mut chunk_of = vec![0u32; *bounds.last().unwrap()];
+    for (d, edge) in bounds.windows(2).enumerate() {
+        chunk_of[edge[0]..edge[1]].fill(d as u32);
+    }
+    let run = |tasks: usize, f: &(dyn Fn(usize) + Sync)| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(tasks) {
+                scope.spawn(|| {
+                    loop {
+                        let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if t >= tasks {
+                            break;
+                        }
+                        f(t);
+                    }
+                });
+            }
+        });
+    };
+    type Parts = Vec<Vec<(usize, usize, f64)>>;
+    let split: Vec<std::sync::Mutex<Parts>> = (0..nch)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    run(nch, &|c| {
+        let mut parts: Parts = vec![Vec::new(); nch];
+        for &(i, j, value) in &lists[c] {
+            parts[chunk_of[i] as usize].push((i, j, value));
+        }
+        *split[c].lock().unwrap() = parts;
+    });
+    let split: Vec<Parts> = split.into_iter().map(|p| p.into_inner().unwrap()).collect();
+    let mut dest = Vec::with_capacity(nch);
+    let mut rest: &mut [f64] = values;
+    for edge in bounds.windows(2) {
+        let len = col_ptr[edge[1]] - col_ptr[edge[0]];
+        let (left, right) = std::mem::take(&mut rest).split_at_mut(len);
+        dest.push(std::sync::Mutex::new(left));
+        rest = right;
+    }
+    let bad = std::sync::atomic::AtomicBool::new(false);
+    run(nch, &|d| {
+        let mut vals = dest[d].lock().unwrap();
+        let base = col_ptr[bounds[d]];
+        for parts in &split {
+            for &(i, j, value) in &parts[d] {
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                match rows.binary_search(&j) {
+                    Ok(pos) => vals[col_ptr[i] - base + pos] += value,
+                    Err(_) => bad.store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+            }
+        }
+    });
+    if bad.into_inner() {
+        return Err(outside());
+    }
+    Ok(())
+}
+
+/// Below this many deferred entries `add_deferred` stays serial.
+const DEFERRED_PAR_MIN: usize = 1 << 15;
+
 impl SparseSchur {
     pub fn new(form: &BlockPsdEquality) -> Result<Self> {
+        Self::new_threaded(form, 1)
+    }
+    /// `new`, building the per-block kernels on `threads` threads (the result
+    /// does not depend on `threads`).
+    pub(crate) fn new_threaded(form: &BlockPsdEquality, threads: usize) -> Result<Self> {
         form.validate()?;
         let m = form.b.len();
         let mut locations = Vec::new();
@@ -650,11 +877,9 @@ impl SparseSchur {
                 }
             }
         }
-        let mut rows: Vec<std::collections::BTreeMap<usize, Vec<Entry>>> = form
-            .blocks
-            .iter()
-            .map(|_| std::collections::BTreeMap::new())
-            .collect();
+        // Coefficients of each block grouped by equality row (increasing),
+        // each row keeping the input order.
+        let mut rows: Vec<Vec<(usize, Entry)>> = vec![Vec::new(); form.blocks.len()];
         for ((&row, &col), &coef) in form
             .b_matrix
             .row
@@ -672,102 +897,33 @@ impl SparseSchur {
                 } else {
                     std::f64::consts::SQRT_2
                 };
-            let target = rows[block].entry(row).or_default();
-            target.push(Entry {
-                row: i,
-                col: j,
-                value: v,
-            });
+            rows[block].push((
+                row,
+                Entry {
+                    row: i,
+                    col: j,
+                    value: v,
+                },
+            ));
         }
+        crate::prof::mark("asm_new:rows");
+        let blocks = build_blocks(rows, &form.blocks, threads);
         let mut schur = Self {
             last_phase: std::sync::Mutex::new([0.0; 7]),
             m,
-            blocks: rows
-                .into_iter()
-                .zip(&form.blocks)
-                .map(|(rows, &side)| {
-                    let mut general = Vec::new();
-                    let mut singletons = Vec::new();
-                    let mut bucket_map: Vec<(Vec<usize>, Vec<usize>, Vec<f64>)> = (0..side)
-                        .map(|_| (Vec::new(), Vec::new(), Vec::new()))
-                        .collect();
-                    for (index, entries) in rows {
-                        if entries.len() == 1 && entries[0].row != entries[0].col {
-                            let e = entries[0].clone();
-                            let b = &mut bucket_map[e.col];
-                            b.0.push(index);
-                            b.1.push(e.row);
-                            b.2.push(e.value);
-                            singletons.push((index, e));
-                        } else {
-                            general.push((index, entries));
-                        }
-                    }
-                    let sing_buckets = bucket_map
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, (rs, _, _))| !rs.is_empty())
-                        .map(|(col, (rows, r, val))| ColBucket { col, rows, r, val })
-                        .collect();
-                    let mut seen = vec![false; side];
-                    let touched: Vec<Vec<usize>> = general
-                        .iter()
-                        .map(|(_, entries)| {
-                            // First-appearance order, as the serial dense GEMM
-                            // builds it, so threaded assembly is bitwise equal.
-                            let mut indices: Vec<usize> = Vec::new();
-                            for index in entries.iter().flat_map(|e| [e.row, e.col]) {
-                                if !seen[index] {
-                                    seen[index] = true;
-                                    indices.push(index);
-                                }
-                            }
-                            for &index in &indices {
-                                seen[index] = false;
-                            }
-                            indices
-                        })
-                        .collect();
-                    let mut targets =
-                        singletons.len() + general.iter().map(|(_, e)| e.len()).sum::<usize>();
-                    let kernels = general
-                        .iter()
-                        .zip(&touched)
-                        .map(|((_, entries), touched)| {
-                            let kernel =
-                                RowKernel::choose(side, entries.len(), touched.len(), targets);
-                            targets -= entries.len();
-                            kernel
-                        })
-                        .collect();
-                    let dense_kernel = if !general.is_empty()
-                        && side >= SMALL_BLOCK_SIDE
-                        && singletons.len() + general.len() >= DENSE_GEMM_MIN_ROWS
-                    {
-                        RowKernel::Gemm
-                    } else {
-                        RowKernel::Pairs
-                    };
-                    Block {
-                        side,
-                        dense_kernel,
-                        rows: general,
-                        singletons,
-                        sing_buckets,
-                        touched,
-                        kernels,
-                    }
-                })
-                .collect(),
+            blocks,
             diag: DiagPart::default(),
             small: SmallPart::default(),
             gram: Vec::new(),
         };
+        crate::prof::mark("asm_new:blocks");
         schur.diag = DiagPart::new(m, &schur.blocks);
+        crate::prof::mark("asm_new:diag");
         // HF_NO_SMALL=1 keeps the pair loop for side 2..8 blocks (bitwise equal to the serial path).
         if std::env::var_os("HF_NO_SMALL").is_none() {
             schur.small = SmallPart::new(m, &schur.blocks, &schur.diag.fast);
         }
+        crate::prof::mark("asm_new:small");
         schur.gram = schur
             .blocks
             .iter()
@@ -779,6 +935,7 @@ impl SparseSchur {
                     .then(|| gram::GramBlock::new(block))
             })
             .collect();
+        crate::prof::mark("asm_new:gram");
         if crate::prof::on() {
             let gram = schur.gram.iter().flatten().filter(|g| g.wanted(1)).count();
             let gram16 = schur.gram.iter().flatten().filter(|g| g.wanted(16)).count();
@@ -1385,16 +1542,11 @@ impl SparseSchur {
         // Chunks hold increasing column ranges and each lists its entries in
         // column order, so this order does not depend on the thread count.
         let t5 = std::time::Instant::now();
-        for list in chunk_deferred {
-            for (i, j, value) in list.into_inner().unwrap() {
-                // Lower-triangle entry (j, i): column i, row j > i.
-                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
-                let pos = rows
-                    .binary_search(&j)
-                    .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
-                values[col_ptr[i] + pos] += value;
-            }
-        }
+        let lists: Vec<_> = chunk_deferred
+            .into_iter()
+            .map(|list| list.into_inner().unwrap())
+            .collect();
+        add_deferred(lists, &bounds, col_ptr, row_idx, values, workers)?;
         let tt = phase.into_inner().unwrap();
         let mut ph = [0.0; 7];
         ph[..6].copy_from_slice(&tt);
@@ -2776,5 +2928,87 @@ mod lower_tests {
         let mut bad = vec![false; nb];
         bad[0] = true;
         assert!(kernel.sparse_plan(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    /// Threaded deferred adds give bitwise the serial sums; an entry outside
+    /// the pattern is an error on both paths.
+    #[test]
+    fn add_deferred_matches_serial() {
+        let m = 600usize;
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut col_ptr = vec![0usize];
+        let mut row_idx = Vec::new();
+        for j in 0..m {
+            let mut rows: Vec<usize> = vec![j];
+            for _ in 0..20 {
+                rows.push(j + (next() % (m - j) as u64) as usize);
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            row_idx.extend(rows);
+            col_ptr.push(row_idx.len());
+        }
+        let bounds = vec![0, 37, 150, 151, 400, m];
+        // Each chunk lists entries for rows j in its range, columns i < j.
+        let mut lists = vec![Vec::new(); bounds.len() - 1];
+        for _ in 0..60_000 {
+            let i = (next() % m as u64) as usize;
+            let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+            let j = rows[(next() % rows.len() as u64) as usize];
+            if j == i {
+                continue;
+            }
+            let c = bounds
+                .windows(2)
+                .position(|e| e[0] <= j && j < e[1])
+                .unwrap();
+            lists[c].push((i, j, (next() % 2001) as f64 / 997.0 - 1.0));
+        }
+        let base: Vec<f64> = (0..row_idx.len()).map(|k| k as f64 * 0.25).collect();
+        let mut serial = base.clone();
+        add_deferred(lists.clone(), &bounds, &col_ptr, &row_idx, &mut serial, 1).unwrap();
+        for workers in [2, 3, 8] {
+            let mut par = base.clone();
+            add_deferred(
+                lists.clone(),
+                &bounds,
+                &col_ptr,
+                &row_idx,
+                &mut par,
+                workers,
+            )
+            .unwrap();
+            assert!(
+                serial
+                    .iter()
+                    .zip(&par)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let mut bad = lists.clone();
+        let missing = (0..m)
+            .find_map(|i| {
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                (i + 1..m)
+                    .find(|j| rows.binary_search(j).is_err())
+                    .map(|j| (i, j))
+            })
+            .unwrap();
+        bad.last_mut().unwrap().push((missing.0, missing.1, 1.0));
+        let mut v = base.clone();
+        assert!(add_deferred(bad.clone(), &bounds, &col_ptr, &row_idx, &mut v, 1).is_err());
+        let mut v = base;
+        assert!(add_deferred(bad, &bounds, &col_ptr, &row_idx, &mut v, 4).is_err());
     }
 }
