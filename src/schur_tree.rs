@@ -363,6 +363,8 @@ impl TreePlan {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let workers = self.threads.max(1);
         // Low phase: tasks over the subtrees below the top.
+        let t_low = std::time::Instant::now();
+        let mut tt = [0.0f64; 4];
         if self.n_low > 0 {
             let mut pending = self.nchild.clone();
             let ready: Vec<usize> = (0..self.ns)
@@ -434,6 +436,7 @@ impl TreePlan {
                 }
             });
         }
+        tt[0] = t_low.elapsed().as_secs_f64();
         // Top phase, in order.
         let mut g2l = vec![0usize; self.n];
         let mut buf = Vec::new();
@@ -450,6 +453,7 @@ impl TreePlan {
                 self.init(s, values, l);
                 self.set_local(s, &mut g2l);
             }
+            let t_u = std::time::Instant::now();
             let parts = if self.recv[s] < PAR_MIN_FLOPS {
                 1
             } else {
@@ -483,6 +487,8 @@ impl TreePlan {
                     }
                 });
             }
+            tt[1] += t_u.elapsed().as_secs_f64();
+            let t_d = std::time::Instant::now();
             let par_diag = ncols >= TEAM_MIN_COLS && workers > 1;
             let res = if par_diag {
                 colmat::team::with_team(workers, |par| unsafe { self.factor_diag(s, l, par) })
@@ -496,6 +502,8 @@ impl TreePlan {
                 }
                 continue;
             }
+            tt[2] += t_d.elapsed().as_secs_f64();
+            let t_b = std::time::Instant::now();
             let below = nrows - ncols;
             let solve_flops = (below * ncols * ncols) as f64;
             if workers > 1 && below >= 2 * workers && solve_flops >= PAR_MIN_FLOPS {
@@ -509,6 +517,18 @@ impl TreePlan {
             } else {
                 unsafe { self.solve_below(s, 0, below, l) };
             }
+            tt[3] += t_b.elapsed().as_secs_f64();
+        }
+        if crate::prof::on() {
+            let root_cols = self.top_order.last().map_or(0, |&s| self.dims(s).0);
+            eprintln!(
+                "HF_TREE factor low {:.4} top_update {:.4} top_diag {:.4} top_below {:.4} (root {root_cols} cols, {:.0} GFLOP/s diag)",
+                tt[0],
+                tt[1],
+                tt[2],
+                tt[3],
+                (root_cols as f64).powi(3) / 3.0 / tt[2].max(1e-9) * 1e-9
+            );
         }
         match fail.into_inner() {
             NONE => Ok(()),
