@@ -14,6 +14,7 @@ mod parallel;
 mod schur_factor;
 mod schur_split;
 mod structured_kkt;
+pub mod prof;
 
 pub mod linalg;
 pub mod schur;

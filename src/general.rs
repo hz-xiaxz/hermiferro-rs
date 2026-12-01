@@ -338,7 +338,10 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
     let mut real_schur_fallback = None;
     let mut unsuccessful = None;
     if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
-        match run.real_schur_rank(&reduction, &cones, cfg.time_limit) {
+        crate::prof::mark("rank_start");
+        let __rank = run.real_schur_rank(&reduction, &cones, cfg.time_limit);
+        crate::prof::mark("rank_done");
+        match __rank {
             Ok((overlapping, ranked)) => {
                 let mut schur_cones = cones.clone();
                 if let Some(ranked) = &ranked {
@@ -677,6 +680,10 @@ impl SolveRun<'_> {
                 let ir_tol = (1e-3 * optimizer_tolerance).max(1e-15);
                 let mut schur_cfg = cfg;
                 schur_cfg.max_centrality_correctors = 1;
+                // Local prototype override (not for upstream).
+                if let Some(n) = std::env::var("HF_NCORR").ok().and_then(|v| v.parse().ok()) {
+                    schur_cfg.max_centrality_correctors = n;
+                }
                 schur_cfg.candidate_check_tol = Some(self.requested_tolerance);
                 schur_cfg.iterative_refinement_abstol =
                     schur_cfg.iterative_refinement_abstol.min(ir_tol);
@@ -724,6 +731,7 @@ impl SolveRun<'_> {
             }
         };
         let setup_seconds = setup_started.elapsed().as_secs_f64();
+        crate::prof::mark("ipm_setup_done");
         let mut solver = solver.map_err(|e| {
             self.optimizer_seconds += setup_seconds;
             Error::new(format!("IPM setup: {e}"))

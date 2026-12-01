@@ -193,7 +193,11 @@ impl<B: SchurBackend> StructuredKkt<B> {
         let normb = crate::linalg::inf_norm(&self.rhs);
         let tolerance =
             settings.iterative_refinement_abstol + settings.iterative_refinement_reltol * normb;
+        let first = norm;
+        let mut steps = 0usize;
+        let log = std::env::var_os("HF_IR_LOG").is_some();
         for _ in 0..settings.iterative_refinement_max_iter {
+            steps += 1;
             if norm <= tolerance {
                 break;
             }
@@ -219,12 +223,16 @@ impl<B: SchurBackend> StructuredKkt<B> {
                 if ratio > 1.0 {
                     std::mem::swap(&mut self.solution, &mut self.trial);
                     std::mem::swap(&mut self.hv, &mut self.trial_hv);
+                    norm = next;
                 }
                 break;
             }
             std::mem::swap(&mut self.solution, &mut self.trial);
             std::mem::swap(&mut self.hv, &mut self.trial_hv);
             norm = next;
+        }
+        if log {
+            eprintln!("HF_IR b {normb:.3e} tol {tolerance:.3e} r0 {first:.3e} r {norm:.3e} steps {steps}");
         }
         // Match upstream's finite-result convention; original-data acceptance
         // is independently enforced after the outer solve.
@@ -238,6 +246,8 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
     }
 
     fn update(&mut self, cones: &CompositeCone, _settings: &IpmSettings) -> bool {
+        let __t0 = std::time::Instant::now();
+        let __g = Guard(crate::prof::KKT_UPDATE, __t0);
         self.factor_ready = self.valid && self.backend.refresh(cones).is_ok();
         self.factor_ready
     }
@@ -258,6 +268,8 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
         z: Option<&mut [f64]>,
         settings: &IpmSettings,
     ) -> bool {
+        let __g = Guard(crate::prof::KKT_SOLVE, std::time::Instant::now());
+        crate::prof::count(crate::prof::N_KKT);
         if !self.valid || !self.factor_ready || self.refined(settings).is_err() {
             return false;
         }
@@ -279,5 +291,12 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
 
     fn linear_solver_info(&self) -> LinearSolverInfo {
         self.backend.solver_info()
+    }
+}
+
+struct Guard(usize, std::time::Instant);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        crate::prof::add(self.0, self.1);
     }
 }
