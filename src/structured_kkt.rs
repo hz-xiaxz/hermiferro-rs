@@ -238,6 +238,8 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
     }
 
     fn update(&mut self, cones: &CompositeCone, _settings: &IpmSettings) -> bool {
+        let __t0 = std::time::Instant::now();
+        let __g = Guard(crate::prof::KKT_UPDATE, __t0);
         self.factor_ready = self.valid && self.backend.refresh(cones).is_ok();
         self.factor_ready
     }
@@ -258,6 +260,8 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
         z: Option<&mut [f64]>,
         settings: &IpmSettings,
     ) -> bool {
+        let __g = Guard(crate::prof::KKT_SOLVE, std::time::Instant::now());
+        crate::prof::count(crate::prof::N_KKT);
         if !self.valid || !self.factor_ready || self.refined(settings).is_err() {
             return false;
         }
@@ -279,5 +283,12 @@ impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
 
     fn linear_solver_info(&self) -> LinearSolverInfo {
         self.backend.solver_info()
+    }
+}
+
+struct Guard(usize, std::time::Instant);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        crate::prof::add(self.0, self.1);
     }
 }

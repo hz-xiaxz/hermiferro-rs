@@ -97,9 +97,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err("unknown solver option".into()),
             }
         }
+        hermiferro::prof::start();
         let problem = CanonicalProblem::read_without_document(PathBuf::from(path))?;
+        hermiferro::prof::mark("read_done");
         let solution = engine::solve_to_json_string(&problem, &settings)?;
+        hermiferro::prof::mark("solve_done");
         println!("{solution}");
+        hermiferro::prof::mark("write_done");
         return Ok(());
     }
     let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();

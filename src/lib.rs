@@ -12,6 +12,7 @@ pub mod ipm;
 mod native_lapack;
 mod schur_factor;
 mod structured_kkt;
+pub mod prof;
 
 pub mod linalg;
 pub mod schur;

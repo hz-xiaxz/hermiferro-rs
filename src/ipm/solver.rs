@@ -959,7 +959,9 @@ impl IpmSolver {
             &IpmSettings,
         ) -> Result<Box<dyn KktSolver>, String>,
     ) -> Result<Self, String> {
+        crate::prof::mark("setup:problemdata_start");
         let mut data = ProblemData::new(q, a, b, cones, &settings);
+        crate::prof::mark("setup:problemdata_done");
         let composite = CompositeCone::new(&data.cones, implicit_psd);
         if composite.numel() != data.m {
             return Err(format!(
@@ -972,8 +974,10 @@ impl IpmSolver {
             return Err("incompatible objective or RHS dimensions".to_string());
         }
         data.equilibrate(&composite, &settings);
+        crate::prof::mark("setup:equilibrate_done");
 
         let solver = build_kkt(&data, &composite, &settings)?;
+        crate::prof::mark("setup:build_kkt_done");
         let linsolver = solver.linear_solver_info();
         let (n, m) = (data.n, data.m);
         let kkt = KktSystem::new(n, m, solver);
@@ -1080,9 +1084,15 @@ impl IpmSolver {
             return;
         }
 
+        let mut __it0 = Instant::now();
         loop {
+            crate::prof::add(crate::prof::ITER, __it0);
+            crate::prof::flush(iter);
+            __it0 = Instant::now();
+            let __t = Instant::now();
             self.residuals.update(&self.variables, &self.data);
             mu = self.variables.calc_mu(&self.residuals, &self.cones);
+            crate::prof::add(crate::prof::RESIDUALS, __t);
 
             self.info.mu = mu;
             self.info.step_length = alpha;
@@ -1188,9 +1198,12 @@ impl IpmSolver {
                 break;
             }
 
-            if !self
+            let __t = Instant::now();
+            let __ok = self
                 .cones
-                .update_scaling(&self.variables.s, &self.variables.z)
+                .update_scaling(&self.variables.s, &self.variables.z);
+            crate::prof::add(crate::prof::CONE_SCALING, __t);
+            if !__ok
             {
                 self.info.status = IpmStatus::NumericalError;
                 break;
@@ -1200,8 +1213,10 @@ impl IpmSolver {
 
             let mut kkt_ok = self.kkt.update(&self.data, &mut self.cones, &self.settings);
 
+            let __t = Instant::now();
             self.step_rhs
                 .affine_step_rhs(&self.residuals, &self.variables, &self.cones);
+            crate::prof::add(crate::prof::RHS, __t);
 
             if kkt_ok {
                 kkt_ok = self.kkt.solve(
@@ -1216,16 +1231,20 @@ impl IpmSolver {
             }
 
             if kkt_ok {
+                let __t = Instant::now();
                 alpha = self.variables.calc_step_length(
                     &self.step_lhs,
                     &mut self.cones,
                     &self.settings,
                     StepDirection::Affine,
                 );
+                crate::prof::add(crate::prof::STEP_LEN, __t);
+                if crate::prof::on() { eprintln!("HF_PROF it={} alpha_aff={:.4}", iter, alpha); }
                 let one_minus_alpha = 1.0 - alpha;
                 sigma = one_minus_alpha * one_minus_alpha * one_minus_alpha;
                 let m_scale = if iter > 1 { 1.0 } else { alpha };
 
+                let __t = Instant::now();
                 self.step_rhs.combined_step_rhs(
                     &self.residuals,
                     &self.variables,
@@ -1235,6 +1254,7 @@ impl IpmSolver {
                     mu,
                     m_scale,
                 );
+                crate::prof::add(crate::prof::RHS, __t);
 
                 kkt_ok = self.kkt.solve(
                     &mut self.step_lhs,
@@ -1253,12 +1273,14 @@ impl IpmSolver {
                 break;
             }
 
+            let __t = Instant::now();
             alpha = self.variables.calc_step_length(
                 &self.step_lhs,
                 &mut self.cones,
                 &self.settings,
                 StepDirection::Affine,
             );
+            crate::prof::add(crate::prof::STEP_LEN, __t);
             if let Some((corr_rhs, corr_lhs, trial_step)) = gondzio_bufs.as_mut()
                 && iter > 1
                 && alpha < 0.95
@@ -1365,6 +1387,8 @@ impl IpmSolver {
         self.solution
             .populate_from(&self.data, &self.variables, &self.info);
         self.solution.solve_time = self.info.solve_time;
+        crate::prof::add(crate::prof::ITER, __it0);
+        crate::prof::summary();
     }
 }
 

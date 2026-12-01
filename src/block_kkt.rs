@@ -106,12 +106,16 @@ impl Layout {
         })
     }
     fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+        let __t = std::time::Instant::now();
+        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
         out.fill(0.);
         for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
             out[row] += v * x[col];
         }
     }
     fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
+        let __t = std::time::Instant::now();
+        let __g = crate::prof::Guard(crate::prof::FMUL, __t);
         out.fill(0.);
         for ((&row, &col), &v) in self.f.row.iter().zip(&self.f.col).zip(&self.f.value) {
             out[col] += v * y[row];
@@ -170,6 +174,7 @@ impl BlockKktBackend {
         threads: usize,
     ) -> Result<Self> {
         let layout = Layout::new(&data.a, &data.cones)?;
+        crate::prof::mark("setup:layout_done");
         if data.b[layout.eq..].iter().any(|&v| v != 0.) {
             return Err(Error::new("block Schur requires zero cone offsets"));
         }
@@ -184,7 +189,9 @@ impl BlockKktBackend {
             source_objective_sign: 1,
         };
         let scaling = PsdBlockDiagonal::identity(&layout.sides)?;
+        crate::prof::mark("setup:form_done");
         let assembler = SparseSchur::new(&form)?;
+        crate::prof::mark("setup:assembler_done");
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;
         let dense_lower = eq.saturating_mul(eq.saturating_add(1)) / 2;
@@ -200,6 +207,7 @@ impl BlockKktBackend {
                 sparse_selected = Some(solver);
             }
         }
+        crate::prof::mark("setup:storage_choice_done");
         let schur_storage = if let Some(sparse) = sparse_selected {
             SchurStorage::Sparse(Box::new(sparse))
         } else if dense_fits {
@@ -321,6 +329,7 @@ impl SchurBackend for BlockKktBackend {
                 // A failed owned factorization may consume its damaged allocation.
                 // A later valid refresh allocates safely under the unchanged size guard.
                 let schur = buffer.get_or_insert_with(|| Matrix::zeros(eq, eq));
+                let __t0 = std::time::Instant::now();
                 // Both native DPOTRF and portable faer LLT read only this triangle.
                 // Refinement evaluates the original implicit KKT operator instead.
                 self.assembler.assemble_blocks_lower_parallel_into(
@@ -328,6 +337,8 @@ impl SchurBackend for BlockKktBackend {
                     schur,
                     self.threads,
                 )?;
+                crate::prof::add(crate::prof::ASSEMBLE, __t0);
+                let __t1 = std::time::Instant::now();
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
                     *factor = Some(SpdFactor::from_checked_lower_owned_par(
@@ -335,6 +346,7 @@ impl SchurBackend for BlockKktBackend {
                         self.threads,
                     )?);
                 }
+                crate::prof::add(crate::prof::FACTOR, __t1);
             }
             SchurStorage::Sparse(sparse) => {
                 self.assembler
@@ -361,15 +373,22 @@ impl SchurBackend for BlockKktBackend {
             return crate::linalg::check_finite(rhs);
         }
         match &self.schur_storage {
-            SchurStorage::Dense { factor, .. } => factor
-                .as_ref()
-                .ok_or_else(|| Error::new("missing block Schur factor"))?
-                .solve_matrix_in_place(rhs),
+            SchurStorage::Dense { factor, .. } => {
+                let __t0 = std::time::Instant::now();
+                let r = factor
+                    .as_ref()
+                    .ok_or_else(|| Error::new("missing block Schur factor"))?
+                    .solve_matrix_in_place(rhs);
+                crate::prof::add(crate::prof::SCHUR_SOLVE, __t0);
+                crate::prof::count(crate::prof::N_SCHUR);
+                r
+            }
             SchurStorage::Sparse(sparse) => sparse.solve_in_place(rhs),
         }
     }
 
     fn apply_scaling(&mut self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        let __g = crate::prof::Guard(crate::prof::APPLY, std::time::Instant::now());
         self.scaling.apply(x, out)
     }
 
