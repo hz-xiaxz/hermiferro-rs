@@ -472,48 +472,79 @@ fn select_sparse(
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
     let mut worse = 0;
-    for &k in &ks {
+    // One candidate: pattern without the first k scalar blocks, then its
+    // symbolic analysis (`None` = pattern too dense, `Some(Err)` = failed).
+    let analyse = |k: usize| -> Option<Result<SparseAnalysis>> {
         let mut exclude = vec![false; nblocks];
         for &(b, _) in &scalars[..k] {
             exclude[b] = true;
         }
-        let Some(col_rows) = assembler.row_cooccurrence_excluding(&exclude, abort) else {
-            if schur_log() {
-                eprintln!("HF_SCHUR candidate k={k}: pattern too dense");
-            }
-            continue;
-        };
-        let Ok(analysis) = SparseAnalysis::new(eq, &col_rows) else {
-            continue;
-        };
-        drop(col_rows);
-        let predicted = cost::sparse(
-            eq,
-            asm_work,
-            gram_ns,
-            analysis.factor_flops(),
-            analysis.solve_nnz(),
-            k,
-            threads,
-        );
-        if schur_log() {
-            eprintln!(
-                "HF_SCHUR candidate k={k} nnz(M_s)={} nnz(L)={} flops={:.3e} predicted={:.4}s (dense {:.4}s) t={:.2}s",
-                analysis.nnz_a(),
-                analysis.nnz_l(),
-                analysis.factor_flops(),
-                predicted,
-                dense_cost,
-                started.elapsed().as_secs_f64()
-            );
-        }
-        if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
-            best = Some((predicted, k, analysis));
-            worse = 0;
+        let col_rows = assembler.row_cooccurrence_excluding(&exclude, abort)?;
+        Some(SparseAnalysis::new(eq, &col_rows))
+    };
+    // Candidates are analysed in batches on separate threads (each analysis
+    // is serial) and then taken in order with the same stopping rule, so the
+    // choice is the one the sequential loop makes.
+    let batch = threads.clamp(1, 6);
+    let mut next = 0;
+    'candidates: while next < ks.len() {
+        let chunk = &ks[next..(next + batch).min(ks.len())];
+        next += chunk.len();
+        let results: Vec<_> = if chunk.len() == 1 {
+            vec![analyse(chunk[0])]
         } else {
-            worse += 1;
-            if worse >= 2 {
-                break;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&k| {
+                        let analyse = &analyse;
+                        scope.spawn(move || analyse(k))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("Schur storage analysis panicked"))
+                    .collect()
+            })
+        };
+        for (&k, result) in chunk.iter().zip(results) {
+            let Some(result) = result else {
+                if schur_log() {
+                    eprintln!("HF_SCHUR candidate k={k}: pattern too dense");
+                }
+                continue;
+            };
+            let Ok(analysis) = result else {
+                continue;
+            };
+            let predicted = cost::sparse(
+                eq,
+                asm_work,
+                gram_ns,
+                analysis.factor_flops(),
+                analysis.solve_nnz(),
+                k,
+                threads,
+            );
+            if schur_log() {
+                eprintln!(
+                    "HF_SCHUR candidate k={k} nnz(M_s)={} nnz(L)={} flops={:.3e} predicted={:.4}s (dense {:.4}s) t={:.2}s",
+                    analysis.nnz_a(),
+                    analysis.nnz_l(),
+                    analysis.factor_flops(),
+                    predicted,
+                    dense_cost,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
+                best = Some((predicted, k, analysis));
+                worse = 0;
+            } else {
+                worse += 1;
+                if worse >= 2 {
+                    break 'candidates;
+                }
             }
         }
     }
