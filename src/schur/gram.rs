@@ -285,6 +285,184 @@ impl GramBlock {
     }
 }
 
+/// Gram assembly of many small blocks at once (the blocks of `SmallPart`).
+///
+/// The global Schur columns are cut into a fixed grid of chunks (independent
+/// of the thread count). A chunk owns its columns: for every block with rows
+/// in it, at local positions `p0..p1` (contiguous, rows being sorted), it adds
+/// the panel `X[p0.., :] X[p0..p1, :]'` by one GEMM. Blocks are visited in
+/// increasing order within a chunk, so each entry receives its block
+/// contributions in the same order for every thread count.
+#[derive(Default)]
+pub(super) struct SmallGram {
+    blocks: Vec<GramBlock>,
+    /// Offset of block k's `X` (rows x t, row-major) in the shared buffer.
+    xptr: Vec<usize>,
+    /// Chunk c covers global columns `bounds[c]..bounds[c + 1]`.
+    bounds: Vec<usize>,
+    /// Panels `(k, p0, p1)` of chunk c at `pptr[c]..pptr[c + 1]`.
+    pptr: Vec<usize>,
+    panels: Vec<(usize, usize, usize)>,
+}
+
+/// Fixed number of column chunks of `SmallGram` (by equal estimated work).
+const SMALL_CHUNKS: usize = 96;
+
+impl SmallGram {
+    pub(super) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub(super) fn new(m: usize, blocks: Vec<GramBlock>) -> Self {
+        let mut xptr = vec![0usize];
+        for b in &blocks {
+            let t = b.side * (b.side + 1) / 2;
+            xptr.push(xptr.last().unwrap() + b.rows.len() * t);
+        }
+        // Lower-triangle work of global column j: rows below j in each block, times t.
+        let mut cost = vec![0usize; m];
+        for b in &blocks {
+            let t = b.side * (b.side + 1) / 2;
+            for (pos, &j) in b.rows.iter().enumerate() {
+                cost[j] += (b.rows.len() - pos) * t + 16;
+            }
+        }
+        let total: usize = cost.iter().sum();
+        let mut bounds = vec![0usize];
+        let mut acc = 0usize;
+        for (j, &c) in cost.iter().enumerate() {
+            acc += c;
+            if bounds.len() < SMALL_CHUNKS && acc * SMALL_CHUNKS >= total * bounds.len() {
+                bounds.push(j + 1);
+            }
+        }
+        if *bounds.last().unwrap() != m {
+            bounds.push(m);
+        }
+        let mut pptr = vec![0usize];
+        let mut panels = Vec::new();
+        for c in bounds.windows(2) {
+            for (k, b) in blocks.iter().enumerate() {
+                let p0 = b.rows.partition_point(|&j| j < c[0]);
+                let p1 = b.rows.partition_point(|&j| j < c[1]);
+                if p1 > p0 {
+                    panels.push((k, p0, p1));
+                }
+            }
+            pptr.push(panels.len());
+        }
+        Self {
+            blocks,
+            xptr,
+            bounds,
+            pptr,
+            panels,
+        }
+    }
+
+    /// Adds the lower contribution of every block (`ws[k]` is block k's
+    /// scaling). Returns `false`, with `out` untouched, if some scaling has no
+    /// Cholesky factor.
+    pub(super) fn assemble_lower(&self, ws: &[&Matrix], out: &mut Matrix, workers: usize) -> bool {
+        let mut factors = Vec::with_capacity(self.blocks.len());
+        for (b, w) in self.blocks.iter().zip(ws) {
+            match b.factor(w) {
+                Some(l) => factors.push(l),
+                None => return false,
+            }
+        }
+        let mut x = vec![0.0; *self.xptr.last().unwrap()];
+        // Formation, over contiguous block ranges of about equal size.
+        {
+            let mut parts: Vec<(usize, &mut [f64])> = Vec::new();
+            let mut rest = &mut x[..];
+            for k in 0..self.blocks.len() {
+                let (head, tail) = rest.split_at_mut(self.xptr[k + 1] - self.xptr[k]);
+                parts.push((k, head));
+                rest = tail;
+            }
+            let form = |chunk: &mut [(usize, &mut [f64])]| {
+                for (k, xk) in chunk.iter_mut() {
+                    self.blocks[*k].form(&factors[*k], 0, xk);
+                }
+            };
+            let nform = workers.min(parts.len() / 8).max(1);
+            if nform <= 1 {
+                form(&mut parts);
+            } else {
+                let per = parts.len().div_ceil(nform);
+                std::thread::scope(|scope| {
+                    for chunk in parts.chunks_mut(per) {
+                        scope.spawn(move || form(chunk));
+                    }
+                });
+            }
+        }
+        let x = &x;
+        let run = |c: usize, c0: usize, mut cols: MatMut<'_, f64>, buf: &mut Vec<f64>| {
+            for &(k, p0, p1) in &self.panels[self.pptr[c]..self.pptr[c + 1]] {
+                let b = &self.blocks[k];
+                let t = b.side * (b.side + 1) / 2;
+                let xk = &x[self.xptr[k]..self.xptr[k + 1]];
+                let (height, width) = (b.rows.len() - p0, p1 - p0);
+                buf.resize(height * width, 0.0);
+                colmat::linalg::matmul::matmul(
+                    MatMut::from_column_major_slice_mut(&mut buf[..height * width], height, width),
+                    Accum::Replace,
+                    MatRef::from_row_major_slice(&xk[p0 * t..], height, t),
+                    MatRef::from_row_major_slice(&xk[p0 * t..p1 * t], width, t).transpose(),
+                    1.0,
+                    Par::Seq,
+                );
+                for jj in 0..width {
+                    let col = cols
+                        .as_mut()
+                        .col_mut(b.rows[p0 + jj] - c0)
+                        .try_as_col_major_mut()
+                        .unwrap()
+                        .as_slice_mut();
+                    let cbuf = &buf[jj * height..(jj + 1) * height];
+                    for (ii, &value) in cbuf.iter().enumerate().skip(jj) {
+                        col[b.rows[p0 + ii]] += value;
+                    }
+                }
+            }
+        };
+        let nchunk = self.bounds.len() - 1;
+        let mut chunks = Vec::with_capacity(nchunk);
+        let mut rest = out.as_mut();
+        for c in 0..nchunk {
+            let (left, right) = rest.split_at_col_mut(self.bounds[c + 1] - self.bounds[c]);
+            chunks.push((c, self.bounds[c], left));
+            rest = right;
+        }
+        let nworkers = workers.min(nchunk);
+        if nworkers <= 1 {
+            let mut buf = Vec::new();
+            for (c, c0, cols) in chunks {
+                run(c, c0, cols, &mut buf);
+            }
+            return true;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let chunks: Vec<_> = chunks.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..nworkers {
+                scope.spawn(|| {
+                    let mut buf = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(i) else { break };
+                        let (c, c0, cols) = chunk.lock().unwrap().take().unwrap();
+                        run(c, c0, cols, &mut buf);
+                    }
+                });
+            }
+        });
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::SparseSchur;
@@ -293,10 +471,11 @@ mod tests {
     use crate::linalg::Matrix;
     use crate::{BlockPsdEquality, SparseCoo};
 
-    /// Blocks of side 9 and 12 (not taken by `SmallPart`) and one 1x1 block,
-    /// with general rows, off-diagonal singletons, and rows on several blocks.
+    /// Blocks of side 9 and 12 (dense Gram kernel), one 1x1 block, and small
+    /// blocks of side 3, 5 and 8 (`SmallPart`), with general rows, off-diagonal
+    /// singletons, and rows on several blocks.
     fn fixture(m: usize) -> (BlockPsdEquality, Vec<usize>) {
-        let blocks = vec![9usize, 12, 1];
+        let blocks = vec![9usize, 12, 1, 3, 5, 8];
         let widths: Vec<usize> = blocks.iter().map(|&n| n * (n + 1) / 2).collect();
         let offsets: Vec<usize> = widths
             .iter()
@@ -397,7 +576,8 @@ mod tests {
             .map(|b| (b.side >= 2).then(|| GramBlock::new(b)))
             .collect();
         // Several panels per block, and both singleton and general rows.
-        for b in kernel.gram.iter().flatten() {
+        assert!(!kernel.small.gram.is_empty());
+        for b in kernel.gram.iter().flatten().filter(|b| b.side > 8) {
             assert!(b.rows.len() > 2 * super::PANEL, "rows {}", b.rows.len());
         }
         assert!(kernel.blocks[..2].iter().all(|b| !b.singletons.is_empty() && !b.rows.is_empty()));

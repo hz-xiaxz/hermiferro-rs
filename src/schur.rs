@@ -334,6 +334,8 @@ struct SmallPart {
     /// per equality row j: (k, position of j in block k's row list)
     jptr: Vec<usize>,
     jent: Vec<(usize, usize)>,
+    /// The same blocks for the Gram kernel (`HF_SMALL_KERNEL=k` keeps the K path).
+    gram: gram::SmallGram,
 }
 
 #[inline]
@@ -380,11 +382,29 @@ impl SmallPart {
             d.jent.extend(r);
             d.jptr.push(d.jent.len());
         }
+        if std::env::var("HF_SMALL_KERNEL").as_deref() != Ok("k") {
+            d.gram = gram::SmallGram::new(
+                m,
+                d.block_of.iter().map(|&b| gram::GramBlock::new(&blocks[b])).collect(),
+            );
+        }
         d
     }
 
     fn is_empty(&self) -> bool {
         self.block_of.is_empty()
+    }
+
+    /// Gram kernel for all small blocks; falls back to the `K` kernel when it
+    /// is disabled or a scaling block has no Cholesky factor.
+    fn assemble_lower_any(&self, blocks: &[&Matrix], out: &mut Matrix, workers: usize) {
+        if !self.gram.is_empty() {
+            let ws: Vec<&Matrix> = self.block_of.iter().map(|&b| blocks[b]).collect();
+            if self.gram.assemble_lower(&ws, out, workers) {
+                return;
+            }
+        }
+        self.assemble_lower(blocks, out, workers);
     }
 
     /// `K` of every local block from its scaling `W`, row-major t x t.
@@ -708,7 +728,7 @@ impl SparseSchur {
         });
         if !self.small.is_empty() {
             let __t = std::time::Instant::now();
-            self.small.assemble_lower(blocks, out, workers);
+            self.small.assemble_lower_any(blocks, out, workers);
             crate::prof::add(crate::prof::ASM_SMALL, __t);
         }
         for (index, (block, &w)) in self.blocks.iter().zip(blocks).enumerate() {
