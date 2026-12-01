@@ -527,6 +527,178 @@ impl GramBlock {
     }
 }
 
+/// `GramBlock::assemble_lower` for several blocks at once, with the same
+/// arithmetic: each block forms `X` with the same row chunks, and every
+/// block's fixed-width panel products run as one pool of tasks. The panels
+/// are then added by target column, each worker owning a range of Schur
+/// columns and adding the blocks in the given order, so every entry receives
+/// the same additions in the same order as block after block. `Ok(false)`
+/// if a scaling block has no Cholesky factor (nothing is added then).
+pub(super) fn assemble_blocks_lower(
+    blocks: &[(&GramBlock, &Matrix)],
+    out: &mut Target<'_>,
+    workers: usize,
+) -> Result<bool> {
+    let mut factors = Vec::with_capacity(blocks.len());
+    for (g, w) in blocks {
+        match g.factor(w) {
+            Some(l) => factors.push(l),
+            None => return Ok(false),
+        }
+    }
+    let workers = workers.max(1);
+    // X of every block, formed in the row chunks `assemble_lower` uses.
+    let mut xs: Vec<Vec<f64>> = blocks
+        .iter()
+        .map(|(g, _)| {
+            let t = g.side * (g.side + 1) / 2;
+            vec![0.0; g.rows.len() * t]
+        })
+        .collect();
+    {
+        let mut forms: Vec<(usize, usize, &mut [f64])> = Vec::new();
+        for (b, x) in xs.iter_mut().enumerate() {
+            let g = blocks[b].0;
+            let (r, t) = (g.rows.len(), g.side * (g.side + 1) / 2);
+            if r == 0 {
+                continue;
+            }
+            let form_workers = if g.ent.len() * t >= FORM_PARALLEL_WORK {
+                workers.min(r)
+            } else {
+                1
+            };
+            let per = r.div_ceil(form_workers);
+            for (k, chunk) in x.chunks_mut(per * t).enumerate() {
+                forms.push((b, k * per, chunk));
+            }
+        }
+        run_pool(workers, forms, |(b, q0, chunk)| {
+            blocks[b].0.form(&factors[b], q0, chunk)
+        });
+    }
+    // Panel products C' (width x height) = X[j0..j0 + width] X[j0..]'.
+    let mut tasks = Vec::new();
+    for (b, (g, _)) in blocks.iter().enumerate() {
+        let r = g.rows.len();
+        for j0 in (0..r).step_by(PANEL) {
+            tasks.push((b, j0, PANEL.min(r - j0)));
+        }
+    }
+    let bufs: Vec<std::sync::Mutex<Vec<f64>>> = tasks
+        .iter()
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    {
+        // Largest first.
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        let size = |i: usize| {
+            let (b, j0, _) = tasks[i];
+            blocks[b].0.rows.len() - j0
+        };
+        order.sort_by(|&a, &b| size(b).cmp(&size(a)).then(a.cmp(&b)));
+        run_pool(workers, order, |i| {
+            let (b, j0, width) = tasks[i];
+            let g = blocks[b].0;
+            let t = g.side * (g.side + 1) / 2;
+            let height = g.rows.len() - j0;
+            let x = &xs[b];
+            let mut buf = vec![0.0; height * width];
+            colmat::linalg::matmul::matmul(
+                MatMut::from_column_major_slice_mut(&mut buf[..], width, height),
+                Accum::Replace,
+                MatRef::from_row_major_slice(&x[j0 * t..(j0 + width) * t], width, t),
+                MatRef::from_row_major_slice(&x[j0 * t..], height, t).transpose(),
+                1.0,
+                Par::Seq,
+            );
+            *bufs[i].lock().unwrap() = buf;
+        });
+    }
+    let bufs: Vec<Vec<f64>> = bufs.into_iter().map(|b| b.into_inner().unwrap()).collect();
+    // Target columns: (column, block, task, jj), in block order per column.
+    let mut targets: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (i, &(b, j0, width)) in tasks.iter().enumerate() {
+        let rows = &blocks[b].0.rows;
+        for jj in 0..width {
+            targets.push((rows[j0 + jj], b, i, jj));
+        }
+    }
+    targets.sort_unstable();
+    let m = match out {
+        Target::Dense(mat) => mat.ncols(),
+        Target::Sparse { col_ptr, .. } => col_ptr.len() - 1,
+    };
+    let work =
+        |&(_, b, i, jj): &(usize, usize, usize, usize)| blocks[b].0.rows.len() - tasks[i].1 - jj;
+    let total: usize = targets.iter().map(work).sum();
+    let nchunk = (8 * workers).max(1);
+    let mut bounds = vec![0usize];
+    let mut starts = vec![0usize];
+    let mut acc = 0usize;
+    for (k, tgt) in targets.iter().enumerate() {
+        acc += work(tgt);
+        let next_col = targets.get(k + 1).map(|t| t.0);
+        if bounds.len() < nchunk
+            && acc * nchunk >= total * bounds.len()
+            && next_col.is_some_and(|c| c != tgt.0)
+        {
+            bounds.push(tgt.0 + 1);
+            starts.push(k + 1);
+        }
+    }
+    bounds.push(m);
+    starts.push(targets.len());
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    let chunks: Vec<_> = out
+        .chunks(&bounds)
+        .into_iter()
+        .enumerate()
+        .map(|(c, chunk)| (c, chunk))
+        .collect();
+    run_pool(workers, chunks, |(c, mut chunk)| {
+        for &(col, b, i, jj) in &targets[starts[c]..starts[c + 1]] {
+            let rows = &blocks[b].0.rows;
+            let (_, j0, width) = tasks[i];
+            let height = rows.len() - j0;
+            let buf = &bufs[i];
+            let items = (jj..height).map(|ii| (rows[j0 + ii], buf[jj + ii * width]));
+            if !chunk.col(col).add(items) {
+                missing.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    if missing.into_inner() {
+        return Err(outside_pattern());
+    }
+    Ok(true)
+}
+
+/// Runs `f` on every item on `workers` threads, items handed out in order.
+fn run_pool<T: Send>(workers: usize, items: Vec<T>, f: impl Fn(T) + Sync) {
+    if workers <= 1 || items.len() <= 1 {
+        items.into_iter().for_each(f);
+        return;
+    }
+    let slots: Vec<std::sync::Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|t| std::sync::Mutex::new(Some(t)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(slots.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else { break };
+                    let item = slot.lock().unwrap().take().unwrap();
+                    f(item);
+                }
+            });
+        }
+    });
+}
+
 /// Adds the lower triangle of `X X'` into `out` at the Schur indices `rows`
 /// (sorted, distinct), with `X` row-major `rows.len() x t`. Fixed-width
 /// column panels, each written by one thread, so the result is the same for
@@ -813,6 +985,7 @@ impl SmallGram {
                 None => return Ok(false),
             }
         }
+        let t_form = std::time::Instant::now();
         let mut x = vec![0.0; *self.xptr.last().unwrap()];
         // Formation, over contiguous block ranges of about equal size.
         {
@@ -840,51 +1013,64 @@ impl SmallGram {
                 });
             }
         }
+        let form_s = t_form.elapsed().as_secs_f64();
+        let t_chunks = std::time::Instant::now();
+        let chunk_max = std::sync::Mutex::new((0.0f64, 0usize));
         let x = &x;
         let missing = std::sync::atomic::AtomicBool::new(false);
         let m = *self.bounds.last().unwrap();
-        let run = |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
-            let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
-            let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
-            // On sparse storage, add into a dense scratch of the chunk's
-            // columns (rows c0..m) and gather once, when the scratch is not
-            // much larger than the updates: a search per update into a long
-            // sparse column costs far more than the update.
-            let rows = m - c0;
-            let updates: usize = panels
-                .iter()
-                .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
-                .sum();
-            if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
-                scratch.clear();
-                scratch.resize((c1 - c0) * rows, 0.0);
-                let mut dense = Chunk::Dense(
-                    c0,
-                    MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
-                );
-                self.add_panels(panels, x, &mut dense, buf, c0);
-                for j in c0..c1 {
-                    let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
-                    let Col::Sparse(prow, pval) = cols.col(j) else {
-                        unreachable!()
-                    };
-                    let mut pos = 0usize;
-                    for (i, &v) in col.iter().enumerate().skip(j - c0) {
-                        let r = i + c0;
-                        while pos < prow.len() && prow[pos] < r {
-                            pos += 1;
-                        }
-                        if pos < prow.len() && prow[pos] == r {
-                            pval[pos] += v;
-                        } else if v != 0.0 {
-                            missing.store(true, std::sync::atomic::Ordering::Relaxed);
+        let run_inner =
+            |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
+                let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
+                let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+                // On sparse storage, add into a dense scratch of the chunk's
+                // columns (rows c0..m) and gather once, when the scratch is not
+                // much larger than the updates: a search per update into a long
+                // sparse column costs far more than the update.
+                let rows = m - c0;
+                let updates: usize = panels
+                    .iter()
+                    .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                    .sum();
+                if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
+                    scratch.clear();
+                    scratch.resize((c1 - c0) * rows, 0.0);
+                    let mut dense = Chunk::Dense(
+                        c0,
+                        MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
+                    );
+                    self.add_panels(panels, x, &mut dense, buf, c0);
+                    for j in c0..c1 {
+                        let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
+                        let Col::Sparse(prow, pval) = cols.col(j) else {
+                            unreachable!()
+                        };
+                        let mut pos = 0usize;
+                        for (i, &v) in col.iter().enumerate().skip(j - c0) {
+                            let r = i + c0;
+                            while pos < prow.len() && prow[pos] < r {
+                                pos += 1;
+                            }
+                            if pos < prow.len() && prow[pos] == r {
+                                pval[pos] += v;
+                            } else if v != 0.0 {
+                                missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
+                    return;
                 }
-                return;
-            }
-            if !self.add_panels(panels, x, &mut cols, buf, 0) {
-                missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.add_panels(panels, x, &mut cols, buf, 0) {
+                    missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+        let run = |c: usize, cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
+            let t = std::time::Instant::now();
+            run_inner(c, cols, buf, scratch);
+            let e = t.elapsed().as_secs_f64();
+            let mut g = chunk_max.lock().unwrap();
+            if e > g.0 {
+                *g = (e, c);
             }
         };
         let nchunk = self.bounds.len() - 1;
@@ -897,6 +1083,25 @@ impl SmallGram {
                 run(c, cols, &mut buf, &mut scratch);
             }
         } else {
+            // Largest first: on sparse storage a chunk's dense scratch (its
+            // columns times the rows below) can cost more than its updates.
+            // The order does not change any chunk's arithmetic.
+            let sparse = matches!(chunks.first(), Some((_, Chunk::Sparse { .. })));
+            let cost = |c: usize| {
+                let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+                let updates: usize = self.panels[self.pptr[c]..self.pptr[c + 1]]
+                    .iter()
+                    .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                    .sum();
+                let scratch = (c1 - c0) * (m - c0);
+                if sparse && scratch <= 4 * updates {
+                    updates + scratch
+                } else {
+                    updates
+                }
+            };
+            let mut chunks = chunks;
+            chunks.sort_by_cached_key(|(c, _)| (std::cmp::Reverse(cost(*c)), *c));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let chunks: Vec<_> = chunks
                 .into_iter()
@@ -915,6 +1120,15 @@ impl SmallGram {
                     });
                 }
             });
+        }
+        if crate::prof::on() {
+            let (cmax, c) = *chunk_max.lock().unwrap();
+            eprintln!(
+                "HF_SMALLGRAM form {form_s:.4} chunks {:.4} slowest chunk {cmax:.4} (#{c} of {nchunk}, cols {}..{})",
+                t_chunks.elapsed().as_secs_f64(),
+                self.bounds[c],
+                self.bounds[c + 1]
+            );
         }
         if missing.into_inner() {
             return Err(outside_pattern());
@@ -961,7 +1175,7 @@ impl SmallGram {
 #[cfg(test)]
 mod tests {
     use super::super::SparseSchur;
-    use super::GramBlock;
+    use super::{GramBlock, PANEL, Target, assemble_blocks_lower};
     use crate::block_diagonal::PsdBlockDiagonal;
     use crate::linalg::Matrix;
     use crate::{BlockPsdEquality, SparseCoo};
@@ -1159,6 +1373,67 @@ mod tests {
         assert!((0..blocks.len()).filter(|&b| kernel.gram_takes(b)).count() >= 3);
         assert!(!kernel.small.gram.is_empty());
         check_sparse_matches_dense(&kernel, &scaling(&blocks, true), &[]);
+    }
+
+    /// The pooled pass over several Gram blocks is bitwise the block-by-block
+    /// pass, on a sparse full-lower pattern with nonzero starting values.
+    #[test]
+    fn pooled_gram_blocks_match_block_by_block() {
+        let (form, blocks) = fixture(400);
+        let kernel = SparseSchur::new(&form).unwrap();
+        let s = scaling(&blocks, true);
+        let grams: Vec<GramBlock> = kernel
+            .blocks
+            .iter()
+            .filter(|b| b.side >= 2)
+            .map(GramBlock::new)
+            .collect();
+        let ws: Vec<&Matrix> = kernel
+            .blocks
+            .iter()
+            .zip(s.blocks())
+            .filter(|(b, _)| b.side >= 2)
+            .map(|(_, w)| w)
+            .collect();
+        assert!(grams.len() >= 4 && grams.iter().any(|g| g.rows.len() > PANEL));
+        let m = kernel.m;
+        let mut col_ptr = vec![0usize];
+        let mut row_idx = Vec::new();
+        for j in 0..m {
+            row_idx.extend(j..m);
+            col_ptr.push(row_idx.len());
+        }
+        let start: Vec<f64> = (0..row_idx.len())
+            .map(|k| ((k * 7919) % 1000) as f64 * 1e-3)
+            .collect();
+        let mut serial = start.clone();
+        {
+            let mut target = Target::Sparse {
+                col_ptr: &col_ptr,
+                row_idx: &row_idx,
+                values: &mut serial,
+            };
+            for (g, w) in grams.iter().zip(&ws) {
+                assert!(g.assemble_lower(w, &mut target, 4).unwrap());
+            }
+        }
+        let pairs: Vec<(&GramBlock, &Matrix)> = grams.iter().zip(ws.iter().copied()).collect();
+        for workers in [1, 3, 16] {
+            let mut pooled = start.clone();
+            let mut target = Target::Sparse {
+                col_ptr: &col_ptr,
+                row_idx: &row_idx,
+                values: &mut pooled,
+            };
+            assert!(assemble_blocks_lower(&pairs, &mut target, workers).unwrap());
+            assert!(
+                serial
+                    .iter()
+                    .zip(&pooled)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "workers {workers}"
+            );
+        }
     }
 
     /// One run of 300 1x1 blocks over 200 rows: 40 long columns (150 rows)
