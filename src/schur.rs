@@ -1056,6 +1056,7 @@ impl SparseSchur {
                           scratch: &mut [f64],
                           work: &mut GeneralRowWork,
                           g: &mut [f64],
+                          cursors: &mut Vec<usize>,
                           deferred: &mut Vec<(usize, usize, f64)>| {
             let base = col_ptr[j0];
             for j in j0..j1 {
@@ -1078,6 +1079,19 @@ impl SparseSchur {
                     let block = &self.blocks[b as usize];
                     let w = blocks[b as usize];
                     let (_, bq) = &block.singletons[q as usize];
+                    if block.singletons.len() >= 32 {
+                        // Bucketed by coefficient column, as in the dense path:
+                        // contiguous reads of W instead of four scattered ones.
+                        cursors.clear();
+                        cursors.extend(
+                            block
+                                .sing_buckets
+                                .iter()
+                                .map(|bk| bk.rows.partition_point(|&i| i < j)),
+                        );
+                        accumulate_singleton_col(j, bq, w, &block.sing_buckets, cursors, scratch);
+                        continue;
+                    }
                     let w_br = w.col_as_slice(bq.row);
                     let w_bc = w.col_as_slice(bq.col);
                     let b_val = 2.0 * bq.value;
@@ -1120,11 +1134,21 @@ impl SparseSchur {
             let mut work = GeneralRowWork::default();
             let mut g = [0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
             let mut deferred = Vec::new();
+            let mut cursors = Vec::new();
             for chunk in &chunks {
                 let Some((j0, j1, vals)) = chunk.lock().unwrap().take() else {
                     continue;
                 };
-                fill_chunk(j0, j1, vals, &mut scratch, &mut work, &mut g, &mut deferred);
+                fill_chunk(
+                    j0,
+                    j1,
+                    vals,
+                    &mut scratch,
+                    &mut work,
+                    &mut g,
+                    &mut cursors,
+                    &mut deferred,
+                );
             }
             deferred
         };
@@ -2199,7 +2223,7 @@ mod lower_tests {
     /// A side-10 block with singleton and general rows, a side-4 block, a
     /// side-12 block, and scalar coordinates touching many rows.
     fn split_assembly_fixture() -> (BlockPsdEquality, PsdBlockDiagonal) {
-        let m = 36;
+        let m = 72;
         let blocks = vec![10, 1, 1, 4, 1, 12, 1, 1, 1];
         let widths: Vec<usize> = blocks.iter().map(|&n| n * (n + 1) / 2).collect();
         let offsets: Vec<usize> = widths
@@ -2271,7 +2295,8 @@ mod lower_tests {
         let (form, scaling) = split_assembly_fixture();
         let kernel = SparseSchur::new(&form).unwrap();
         let m = form.b.len();
-        assert!(kernel.blocks.iter().any(|b| b.side > SMALL_SIDE && !b.singletons.is_empty()));
+        // Large blocks with many singletons take the bucketed singleton kernel.
+        assert!(kernel.blocks.iter().any(|b| b.side > SMALL_SIDE && b.singletons.len() >= 32));
         let mut dense = Matrix::zeros(m, m);
         kernel
             .assemble_blocks_lower_parallel_into(&scaling, &mut dense, 1)
