@@ -24,22 +24,59 @@ pub(crate) fn lower_cooccurrence_from_blocks<'a>(
     block_rows: impl IntoIterator<Item = &'a [usize]>,
     abort_if_nnz_exceeds: Option<usize>,
 ) -> Option<Vec<Vec<usize>>> {
-    let mut cols: Vec<Vec<usize>> = (0..eq).map(|j| vec![j]).collect();
-    for rows in block_rows {
-        for (pos, &col) in rows.iter().enumerate() {
-            cols[col].extend_from_slice(&rows[pos..]);
+    lower_cooccurrence_bitset(eq, block_rows, abort_if_nnz_exceeds)
+}
+
+/// Same result as the pair-pushing loop (sorted distinct rows `>= j` per column,
+/// same abort rule in the same column order), from a bitset union per column:
+/// column j is the union of the row sets of the blocks that contain row j.
+fn lower_cooccurrence_bitset<'a>(
+    eq: usize,
+    block_rows: impl IntoIterator<Item = &'a [usize]>,
+    abort_if_nnz_exceeds: Option<usize>,
+) -> Option<Vec<Vec<usize>>> {
+    let words = eq.div_ceil(64);
+    let blocks: Vec<&[usize]> = block_rows.into_iter().collect();
+    // bitset per block, and the blocks containing each row
+    let mut bits = vec![0u64; blocks.len() * words];
+    let mut per_row: Vec<Vec<u32>> = vec![Vec::new(); eq];
+    for (b, rows) in blocks.iter().enumerate() {
+        let w = &mut bits[b * words..(b + 1) * words];
+        for &r in rows.iter() {
+            w[r / 64] |= 1u64 << (r % 64);
+            per_row[r].push(b as u32);
         }
     }
+    let mut acc = vec![0u64; words];
+    let mut cols = Vec::with_capacity(eq);
     let mut total_nnz = 0usize;
-    for col in &mut cols {
-        col.sort_unstable();
-        col.dedup();
-        total_nnz = total_nnz.saturating_add(col.len());
+    for j in 0..eq {
+        let w0 = j / 64;
+        acc[w0..].fill(0);
+        acc[w0] |= 1u64 << (j % 64);
+        for &b in &per_row[j] {
+            let src = &bits[b as usize * words..(b as usize + 1) * words];
+            for (d, s) in acc[w0..].iter_mut().zip(&src[w0..]) {
+                *d |= *s;
+            }
+        }
+        acc[w0] &= !0u64 << (j % 64);
+        let count: usize = acc[w0..].iter().map(|x| x.count_ones() as usize).sum();
+        total_nnz = total_nnz.saturating_add(count);
         if let Some(limit) = abort_if_nnz_exceeds
             && total_nnz > limit
         {
             return None;
         }
+        let mut col = Vec::with_capacity(count);
+        for (k, &x) in acc[w0..].iter().enumerate() {
+            let mut x = x;
+            while x != 0 {
+                col.push((w0 + k) * 64 + x.trailing_zeros() as usize);
+                x &= x - 1;
+            }
+        }
+        cols.push(col);
     }
     Some(cols)
 }
