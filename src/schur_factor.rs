@@ -84,6 +84,63 @@ fn lower_cooccurrence_bitset<'a>(
     Some(cols)
 }
 
+/// METIS nested-dissection ordering (`perm[new] = old`) of the graph of a
+/// lower-triangle pattern (the diagonal is dropped).
+fn nested_dissection(a: &SymbolicSparseColMat<usize>) -> Result<Vec<usize>> {
+    let n = a.ncols();
+    let col_ptr = a.col_ptr();
+    let row_idx = a.row_idx();
+    let mut degree = vec![0usize; n];
+    for j in 0..n {
+        for &r in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            if r != j {
+                degree[j] += 1;
+                degree[r] += 1;
+            }
+        }
+    }
+    let edges: usize = degree.iter().sum();
+    if edges > i32::MAX as usize || n > i32::MAX as usize {
+        return Err(Error::new("pattern too large for 32-bit METIS"));
+    }
+    let mut xadj = vec![0i32; n + 1];
+    for j in 0..n {
+        xadj[j + 1] = xadj[j] + degree[j] as i32;
+    }
+    let mut next: Vec<usize> = xadj[..n].iter().map(|&x| x as usize).collect();
+    let mut adjncy = vec![0i32; edges];
+    for j in 0..n {
+        for &r in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            if r != j {
+                adjncy[next[j]] = r as i32;
+                next[j] += 1;
+                adjncy[next[r]] = j as i32;
+                next[r] += 1;
+            }
+        }
+    }
+    let mut nvtxs = n as i32;
+    let mut perm = vec![0i32; n];
+    let mut iperm = vec![0i32; n];
+    // SAFETY: xadj/adjncy describe an n-vertex graph, perm/iperm have length n,
+    // and null vertex weights and options select METIS defaults.
+    let status = unsafe {
+        metis_sys::METIS_NodeND(
+            &mut nvtxs,
+            xadj.as_mut_ptr(),
+            adjncy.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            perm.as_mut_ptr(),
+            iperm.as_mut_ptr(),
+        )
+    };
+    if status != metis_sys::rstatus_et_METIS_OK as i32 {
+        return Err(Error::new(format!("METIS_NodeND failed ({status})")));
+    }
+    Ok(perm.into_iter().map(|p| p as usize).collect())
+}
+
 /// Symbolic analysis (AMD ordering and elimination structure) of a lower-triangle
 /// pattern, with the operation counts used to choose between dense and sparse
 /// storage before any numeric memory is allocated.
@@ -146,6 +203,33 @@ impl SparseAnalysis {
         Ok(Self {
             eq,
             symbolic_a,
+            symbolic_llt,
+        })
+    }
+
+    /// The same pattern ordered by METIS nested dissection instead of AMD.
+    pub(crate) fn with_nested_dissection(&self) -> Result<Self> {
+        let perm = nested_dissection(&self.symbolic_a)?;
+        let inverse = {
+            let mut inv = vec![0usize; self.eq];
+            for (new, &old) in perm.iter().enumerate() {
+                inv[old] = new;
+            }
+            inv
+        };
+        let ordering = colmat::sparse::linalg::cholesky::SymmetricOrdering::Custom(
+            colmat::perm::PermRef::new_checked(&perm, &inverse, self.eq),
+        );
+        let symbolic_llt = factorize_symbolic_cholesky(
+            self.symbolic_a.as_ref(),
+            Side::Lower,
+            ordering,
+            Default::default(),
+        )
+        .map_err(|e| Error::new(format!("sparse Schur symbolic Cholesky failed: {e:?}")))?;
+        Ok(Self {
+            eq: self.eq,
+            symbolic_a: self.symbolic_a.clone(),
             symbolic_llt,
         })
     }
@@ -686,6 +770,47 @@ impl SparseColumns<'_> {
 mod tests {
     use super::*;
     use crate::linalg::SpdFactor;
+
+    #[test]
+    fn nested_dissection_ordering_solves_like_amd() {
+        // 2-D 5-point grid Laplacian plus a shift: nested dissection's home ground.
+        let side = 24usize;
+        let n = side * side;
+        let col_rows: Vec<Vec<usize>> = (0..n)
+            .map(|j| {
+                let mut rows = vec![j];
+                if j % side + 1 < side {
+                    rows.push(j + 1);
+                }
+                if j + side < n {
+                    rows.push(j + side);
+                }
+                rows
+            })
+            .collect();
+        let amd = SparseAnalysis::new(n, &col_rows).unwrap();
+        let nd = amd.with_nested_dissection().unwrap();
+        assert_eq!(nd.nnz_a(), amd.nnz_a());
+        let rhs: Vec<f64> = (0..n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
+        let mut solutions = Vec::new();
+        for analysis in [amd, nd] {
+            let mut solver = SparseSchurSolver::from_analysis(analysis, 1 << 30).unwrap();
+            let (col_ptr, row_idx, values) = solver.pattern_and_values_mut();
+            for j in 0..n {
+                for t in col_ptr[j]..col_ptr[j + 1] {
+                    values[t] = if row_idx[t] == j { 4.5 } else { -1.0 };
+                }
+            }
+            solver.factorize().unwrap();
+            let mut x = Matrix::from_fn(n, 1, |i, _| rhs[i]);
+            solver.solve_in_place(&mut x).unwrap();
+            solutions.push(x);
+        }
+        let diff = (0..n)
+            .map(|i| (solutions[0][(i, 0)] - solutions[1][(i, 0)]).abs())
+            .fold(0.0, f64::max);
+        assert!(diff < 1e-12, "{diff}");
+    }
 
     #[test]
     fn sparse_schur_matches_dense_factor_on_banded_spd_and_rejects_indefinite() {

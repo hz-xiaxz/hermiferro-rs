@@ -427,6 +427,42 @@ const SPARSE_MARGIN: f64 = 0.9;
 /// Candidate numbers of split-off dense columns.
 const DENSE_COL_CANDIDATES: [usize; 12] = [0, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256];
 
+/// Fill-reducing ordering of the chosen pattern: AMD (from the candidate
+/// analysis) or METIS nested dissection, whichever needs fewer factor flops.
+/// `HF_ORDER=amd|metis` forces one.
+fn choose_ordering(amd: SparseAnalysis) -> SparseAnalysis {
+    let mode = std::env::var("HF_ORDER").unwrap_or_default();
+    if mode == "amd" {
+        return amd;
+    }
+    let started = std::time::Instant::now();
+    match amd.with_nested_dissection() {
+        Ok(nd) => {
+            let use_nd = mode == "metis" || nd.factor_flops() < amd.factor_flops();
+            if schur_log() {
+                eprintln!(
+                    "HF_SCHUR ordering: amd nnz(L)={} flops={:.3e} solve_nnz={:.3e} | metis nnz(L)={} flops={:.3e} solve_nnz={:.3e} ({:.2}s) -> {}",
+                    amd.nnz_l(),
+                    amd.factor_flops(),
+                    amd.solve_nnz(),
+                    nd.nnz_l(),
+                    nd.factor_flops(),
+                    nd.solve_nnz(),
+                    started.elapsed().as_secs_f64(),
+                    if use_nd { "metis" } else { "amd" }
+                );
+            }
+            if use_nd { nd } else { amd }
+        }
+        Err(e) => {
+            if schur_log() {
+                eprintln!("HF_SCHUR ordering: metis failed ({e}), keeping amd");
+            }
+            amd
+        }
+    }
+}
+
 /// Chooses sparse storage and its dense columns, or `None` for dense.
 fn select_sparse(
     assembler: &SparseSchur,
@@ -563,6 +599,7 @@ fn select_sparse(
     if !chosen {
         return None;
     }
+    let analysis = choose_ordering(analysis);
     let mut exclude = vec![false; nblocks];
     let mut dense = Vec::with_capacity(k);
     for &(b, _) in &scalars[..k] {
