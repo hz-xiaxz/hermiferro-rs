@@ -103,6 +103,17 @@ impl PsdBlockDiagonal {
         for (b, (g, work)) in self.blocks.iter().zip(&mut self.work).enumerate() {
             let CongruenceWork { x, gx, gxg } = work;
             let n = g.nrows();
+            if n == 1 {
+                // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1 matmuls.
+                let k = self.offsets[b];
+                let gv = g[(0, 0)];
+                let v = (gv * input[k]) * gv;
+                if !v.is_finite() {
+                    return Err(Error::new("PSD operator output overflow"));
+                }
+                output[k] = v;
+                continue;
+            }
             let mut k = self.offsets[b];
             for j in 0..n {
                 for i in 0..=j {

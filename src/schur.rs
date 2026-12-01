@@ -41,13 +41,517 @@ struct Block {
     rows: Vec<(usize, Vec<Entry>)>,
     singletons: Vec<(usize, Entry)>,
     sing_buckets: Vec<ColBucket>,
+    // Per general row: distinct matrix indices of its entries and the
+    // contraction kernel chosen for it by estimated cost (sparse storage).
+    touched: Vec<Vec<usize>>,
+    kernels: Vec<RowKernel>,
+    // Kernel for every general row on dense storage: one triangular GEMM per
+    // row once the block is large enough, which measured faster than the
+    // per-row choice there (the cost model only pays off on sparse storage).
+    dense_kernel: RowKernel,
+}
+
+/// Contraction kernel for one general row `j` of a block, after the F1/F2/F3
+/// formulas of Fujisawa, Kojima and Nakata (Math. Program. 79, 1997). Each
+/// computes `<A_i, W A_j W>` for the block's singleton rows and for the
+/// general rows from `j` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKernel {
+    /// F3: contract coefficient pairs directly with entries of `W`.
+    Pairs,
+    /// F2: form `A_j W` on the touched indices `T` of `A_j`, then evaluate each
+    /// required entry of `W A_j W` as a dot product of length `|T|`.
+    Products,
+    /// F1: form the upper triangle of `W A_j W` by one triangular GEMM.
+    Gemm,
+}
+
+/// Cost of one GEMM multiply-add relative to a scattered scalar multiply-add.
+const GEMM_FLOP_COST: f64 = 0.25;
+
+/// Blocks below this order always use pair contraction.
+const SMALL_BLOCK_SIDE: usize = 16;
+
+/// Dense storage uses the per-row GEMM once a block has this many rows.
+const DENSE_GEMM_MIN_ROWS: usize = 32;
+
+impl RowKernel {
+    /// Estimated multiply-adds for a row with `nnz` entries over `touched`
+    /// distinct indices that contracts against `targets` entries.
+    fn choose(side: usize, nnz: usize, touched: usize, targets: usize) -> Self {
+        // For small blocks the setup of F1/F2 dominates (the threshold of the
+        // former whole-block GEMM path).
+        if side < SMALL_BLOCK_SIDE {
+            return Self::Pairs;
+        }
+        let (side, nnz, touched, targets) =
+            (side as f64, nnz as f64, touched as f64, targets as f64);
+        // Each coefficient pair reads four scattered entries of W.
+        let pairs = 3.0 * nnz * targets;
+        let setup = 2.0 * nnz * side + side * touched;
+        let products = setup + side * touched + targets * touched;
+        let gemm = setup + GEMM_FLOP_COST * 0.5 * side * side * touched + targets;
+        if pairs <= products && pairs <= gemm {
+            Self::Pairs
+        } else if products <= gemm {
+            Self::Products
+        } else {
+            Self::Gemm
+        }
+    }
 }
 pub struct SparseSchur {
     m: usize,
     blocks: Vec<Block>,
+    diag: DiagPart,
+    small: SmallPart,
+}
+
+/// The 1x1 blocks (scalar or orthant coordinates). Their lower Schur
+/// contribution is A' D A with D diagonal. A large run of consecutive 1x1
+/// blocks is assembled one Schur column at a time, so writes stay inside that
+/// column and columns run in parallel; a small run keeps the per-block pair loop.
+///
+/// Each run is assembled at the position of its first block, and each entry
+/// receives the same products, `(a_i a_j) w w`, in the same block order as the
+/// per-block pair loop. The lower triangle is therefore bitwise identical to
+/// that loop for every thread count.
+#[derive(Default)]
+struct DiagPart {
+    /// Whether block `b` is assembled here.
+    fast: Vec<bool>,
+    /// Block index of each local coordinate `k`, in increasing order.
+    block_of: Vec<usize>,
+    /// CSC over local coordinates: sorted equality rows and coefficients.
+    kptr: Vec<usize>,
+    krow: Vec<usize>,
+    kval: Vec<f64>,
+    /// Per equality row `j`: `(k, a_jk, position of j in coordinate k's list)`,
+    /// in increasing `k`.
+    jptr: Vec<usize>,
+    jent: Vec<(usize, f64, usize)>,
+    /// Maximal ranges of local coordinates whose blocks are consecutive.
+    runs: Vec<std::ops::Range<usize>>,
+}
+
+impl DiagPart {
+    /// Below this many lower-triangle products a run uses the pair loop.
+    const COLUMN_MIN_WORK: usize = 1 << 16;
+
+    fn new(m: usize, blocks: &[Block]) -> Self {
+        let mut d = DiagPart {
+            fast: vec![false; blocks.len()],
+            kptr: vec![0],
+            ..Default::default()
+        };
+        let mut per_row: Vec<Vec<(usize, f64, usize)>> = vec![Vec::new(); m];
+        for (b, block) in blocks.iter().enumerate() {
+            if block.side != 1
+                || !block.singletons.is_empty()
+                || block.rows.iter().any(|(_, e)| e.len() != 1)
+            {
+                continue;
+            }
+            d.fast[b] = true;
+            let k = d.block_of.len();
+            if k == 0 || d.block_of[k - 1] + 1 != b {
+                d.runs.push(k..k);
+            }
+            d.runs.last_mut().unwrap().end = k + 1;
+            d.block_of.push(b);
+            for (pos, (j, e)) in block.rows.iter().enumerate() {
+                per_row[*j].push((k, e[0].value, pos));
+                d.krow.push(*j);
+                d.kval.push(e[0].value);
+            }
+            d.kptr.push(d.krow.len());
+        }
+        if d.block_of.is_empty() {
+            return DiagPart::default();
+        }
+        d.jptr.push(0);
+        for r in per_row {
+            d.jent.extend(r);
+            d.jptr.push(d.jent.len());
+        }
+        d
+    }
+
+    fn is_fast(&self, block: usize) -> bool {
+        self.fast.get(block).copied().unwrap_or(false)
+    }
+
+    /// The run whose first block is `block`, if any.
+    fn run_starting_at(&self, block: usize) -> Option<std::ops::Range<usize>> {
+        self.runs
+            .binary_search_by_key(&block, |run| self.block_of[run.start])
+            .ok()
+            .map(|i| self.runs[i].clone())
+    }
+
+    /// Run entries of Schur column `j`: `(k, a_jk, position)` with `k` in `run`.
+    fn column_entries(
+        &self,
+        run: &std::ops::Range<usize>,
+        j: usize,
+    ) -> impl Iterator<Item = &(usize, f64, usize)> {
+        let entries = &self.jent[self.jptr[j]..self.jptr[j + 1]];
+        let first = entries.partition_point(|e| e.0 < run.start);
+        entries[first..].iter().take_while(|e| e.0 < run.end)
+    }
+
+    fn fill_columns(
+        &self,
+        run: &std::ops::Range<usize>,
+        w: &[f64],
+        j0: usize,
+        mut cols: MatMut<'_, f64>,
+    ) {
+        for c in 0..cols.ncols() {
+            let j = j0 + c;
+            let col = cols
+                .as_mut()
+                .col_mut(c)
+                .try_as_col_major_mut()
+                .unwrap()
+                .as_slice_mut();
+            for &(k, a, pos) in self.column_entries(run, j) {
+                let wk = w[k - run.start];
+                for t in self.kptr[k] + pos..self.kptr[k + 1] {
+                    // Same operands and order as the pair loop's (true, true) case.
+                    col[self.krow[t]] += self.kval[t] * a * wk * wk;
+                }
+            }
+        }
+    }
+
+    /// Adds the lower triangle of one run's A' D A into `out`, with D_k = w_k^2.
+    fn assemble_run(
+        &self,
+        run: std::ops::Range<usize>,
+        blocks: &[&Matrix],
+        out: &mut Matrix,
+        workers: usize,
+    ) {
+        let w: Vec<f64> = run
+            .clone()
+            .map(|k| blocks[self.block_of[k]][(0, 0)])
+            .collect();
+        let work: usize = run
+            .clone()
+            .map(|k| {
+                let n = self.kptr[k + 1] - self.kptr[k];
+                n * (n + 1) / 2
+            })
+            .sum();
+        if work < Self::COLUMN_MIN_WORK {
+            for k in run.clone() {
+                let wk = w[k - run.start];
+                for p in self.kptr[k]..self.kptr[k + 1] {
+                    let (i, a) = (self.krow[p], self.kval[p]);
+                    for q in self.kptr[k]..=p {
+                        out[(i, self.krow[q])] += a * self.kval[q] * wk * wk;
+                    }
+                }
+            }
+            return;
+        }
+        if workers <= 1 {
+            self.fill_columns(&run, &w, 0, out.as_mut());
+            return;
+        }
+        // Several chunks of roughly equal cost per worker, handed out dynamically.
+        let m = out.nrows();
+        let cost: Vec<usize> = (0..m)
+            .map(|j| {
+                self.column_entries(&run, j)
+                    .map(|&(k, _, pos)| self.kptr[k + 1] - self.kptr[k] - pos)
+                    .sum()
+            })
+            .collect();
+        let nchunk = workers * 4;
+        let mut bounds = vec![0usize];
+        let mut acc = 0usize;
+        for (j, &c) in cost.iter().enumerate() {
+            acc += c;
+            if bounds.len() < nchunk && acc * nchunk >= work * bounds.len() {
+                bounds.push(j + 1);
+            }
+        }
+        if bounds.last() != Some(&m) {
+            bounds.push(m);
+        }
+        let mut chunks = Vec::with_capacity(bounds.len() - 1);
+        let mut rem = out.as_mut();
+        for edge in bounds.windows(2) {
+            let (left, right) = rem.split_at_col_mut(edge[1] - edge[0]);
+            chunks.push(std::sync::Mutex::new(Some((edge[0], left))));
+            rem = right;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(chunks.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(i) else { break };
+                        let (j0, cols) = chunk.lock().unwrap().take().unwrap();
+                        self.fill_columns(&run, &w, j0, cols);
+                    }
+                });
+            }
+        });
+    }
+}
+/// Largest block side `SmallPart` can take (sizes its stack buffers).
+const SMALL_SIDE: usize = 15;
+
+/// Default side limit for `SmallPart` (`HF_SMALL_SIDE` overrides, at most
+/// `SMALL_SIDE`). Above 15 the pair kernel is no longer forced and F1/F2 rows
+/// take over; below it the svec kernel replaces the F3 pair loops, whose
+/// cost grows with the product of the two rows' entry counts.
+fn small_side_limit() -> usize {
+    std::env::var("HF_SMALL_SIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(SMALL_SIDE)
+        .min(SMALL_SIDE)
+}
+
+/// Blocks of side <= `SMALL_SIDE` that `DiagPart` does not take (small PSD blocks,
+/// e.g. J=3 cap blocks, and any 1x1 blocks outside a `DiagPart` run).
+/// Row `i` of block `b` is its svec coefficient vector `f_i` (length
+/// t = s(s+1)/2, stored sparsely), and the block's Schur contribution is
+/// `F K F'` with `K[(p,q),(r,u)] = tr(E_pq W E_ru W)`. Column `j` of the lower
+/// triangle gets `f_i . (K f_j)` for the rows `i >= j` of every block that
+/// contains `j`: one dense `g = K f_j` (t x nnz(f_j)) and then nnz(f_i)
+/// gathers per target, instead of nnz(f_i) nnz(f_j) scattered pairs of `W`
+/// entries. All writes for one column stay inside that column: cache
+/// friendly, and parallel over columns without synchronisation.
+#[derive(Default)]
+struct SmallPart {
+    /// whether block b is handled here
+    fast: Vec<bool>,
+    /// per local block k: global block index, side, svec length t
+    block_of: Vec<usize>,
+    side: Vec<usize>,
+    /// rows of local block k (sorted) live in rptr[k]..rptr[k+1] of `rows`;
+    /// the nonzeros of row r's coefficient vector (svec index, value) at
+    /// fptr[r]..fptr[r+1] of `fidx` / `fval`
+    rptr: Vec<usize>,
+    rows: Vec<usize>,
+    fptr: Vec<usize>,
+    fidx: Vec<u32>,
+    fval: Vec<f64>,
+    /// nonzeros of rows r.. up to the end of r's block (cost estimate)
+    tail: Vec<usize>,
+    /// per equality row j: (k, position of j in block k's row list)
+    jptr: Vec<usize>,
+    jent: Vec<(usize, usize)>,
+}
+
+#[inline]
+fn svec_index(p: usize, q: usize) -> usize {
+    let (p, q) = (p.min(q), p.max(q));
+    q * (q + 1) / 2 + p
+}
+
+impl SmallPart {
+    fn new(m: usize, blocks: &[Block], skip: &[bool], max_side: usize) -> Self {
+        let max_side = max_side.min(SMALL_SIDE);
+        let mut d = SmallPart { fast: vec![false; blocks.len()], rptr: vec![0], fptr: vec![0], ..Default::default() };
+        let mut per_row: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
+        let mut dense = vec![0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
+        for (b, block) in blocks.iter().enumerate() {
+            if block.side < 2 || block.side > max_side || skip.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            let side = block.side;
+            let t = side * (side + 1) / 2;
+            let mut rows: Vec<(usize, Vec<&Entry>)> = block
+                .rows
+                .iter()
+                .map(|(j, e)| (*j, e.iter().collect()))
+                .chain(block.singletons.iter().map(|(j, e)| (*j, vec![e])))
+                .collect();
+            rows.sort_unstable_by_key(|(j, _)| *j);
+            d.fast[b] = true;
+            let k = d.block_of.len();
+            d.block_of.push(b);
+            d.side.push(side);
+            let first = d.rows.len();
+            for (pos, (j, entries)) in rows.iter().enumerate() {
+                per_row[*j].push((k, pos));
+                d.rows.push(*j);
+                let f = &mut dense[..t];
+                for e in entries {
+                    f[svec_index(e.row, e.col)] += e.value;
+                }
+                for (index, v) in f.iter_mut().enumerate() {
+                    if *v != 0.0 {
+                        d.fidx.push(index as u32);
+                        d.fval.push(*v);
+                        *v = 0.0;
+                    }
+                }
+                d.fptr.push(d.fidx.len());
+            }
+            d.rptr.push(d.rows.len());
+            let end = d.fptr[d.rows.len()];
+            d.tail.extend((first..d.rows.len()).map(|r| end - d.fptr[r]));
+        }
+        d.jptr.push(0);
+        for r in per_row {
+            d.jent.extend(r);
+            d.jptr.push(d.jent.len());
+        }
+        d
+    }
+
+    fn is_empty(&self) -> bool {
+        self.block_of.is_empty()
+    }
+
+    /// `K` of every local block from its scaling `W`, row-major t x t.
+    fn kernels(&self, blocks: &[&Matrix]) -> (Vec<usize>, Vec<f64>) {
+        let mut kptr = vec![0usize];
+        let mut kk = Vec::new();
+        for (k, &b) in self.block_of.iter().enumerate() {
+            let w = blocks[b];
+            let side = self.side[k];
+            // unit symmetric basis E_pq as lists of (a, b) with E = sum e_a e_b'
+            let mut basis: Vec<Vec<(usize, usize)>> = Vec::new();
+            for q in 0..side {
+                for p in 0..=q {
+                    basis.push(if p == q { vec![(p, p)] } else { vec![(p, q), (q, p)] });
+                }
+            }
+            for x in &basis {
+                for y in &basis {
+                    // tr(e_a e_b' W e_c e_d' W) = W[b,c] W[d,a]
+                    let mut v = 0.0;
+                    for &(a1, b1) in x {
+                        for &(c1, d1) in y {
+                            v += w[(b1, c1)] * w[(d1, a1)];
+                        }
+                    }
+                    kk.push(v);
+                }
+            }
+            kptr.push(kk.len());
+        }
+        (kptr, kk)
+    }
+
+    /// Adds the small blocks' contribution to rows `>= j` of Schur column `j`.
+    #[inline]
+    fn fill_column(&self, j: usize, kptr: &[usize], kk: &[f64], col: &mut [f64], g: &mut [f64]) {
+        if self.jptr.is_empty() {
+            return;
+        }
+        let (fptr, fidx, fval) = (&self.fptr, &self.fidx, &self.fval);
+        for &(k, pos) in &self.jent[self.jptr[j]..self.jptr[j + 1]] {
+            let t = self.side[k] * (self.side[k] + 1) / 2;
+            let kmat = &kk[kptr[k]..kptr[k + 1]];
+            let r0 = self.rptr[k];
+            // g = K f_j from the rows of the symmetric K.
+            let g = &mut g[..t];
+            g.fill(0.0);
+            for e in fptr[r0 + pos]..fptr[r0 + pos + 1] {
+                let (index, v) = (fidx[e] as usize, fval[e]);
+                for (gr, &kv) in g.iter_mut().zip(&kmat[index * t..(index + 1) * t]) {
+                    *gr += v * kv;
+                }
+            }
+            let rows = &self.rows[r0..self.rptr[k + 1]];
+            for (q, &row) in rows.iter().enumerate().skip(pos) {
+                let mut value = 0.0;
+                for e in fptr[r0 + q]..fptr[r0 + q + 1] {
+                    value += fval[e] * g[fidx[e] as usize];
+                }
+                col[row] += value;
+            }
+        }
+    }
+
+    /// Estimated cost of `fill_column(j)`.
+    fn column_cost(&self, j: usize) -> f64 {
+        if self.jptr.is_empty() {
+            return 0.0;
+        }
+        self.jent[self.jptr[j]..self.jptr[j + 1]]
+            .iter()
+            .map(|&(k, pos)| {
+                let t = self.side[k] * (self.side[k] + 1) / 2;
+                let r = self.rptr[k] + pos;
+                let nnz_j = self.fptr[r + 1] - self.fptr[r];
+                (nnz_j * t + self.tail[r] + (self.rptr[k + 1] - r)) as f64
+            })
+            .sum()
+    }
+
+    /// Adds the small blocks' contribution to the lower triangle of `out`.
+    fn assemble_lower(&self, blocks: &[&Matrix], out: &mut Matrix, workers: usize) {
+        let m = out.nrows();
+        let (kptr, kk) = self.kernels(blocks);
+        let cost: Vec<usize> = (0..m).map(|j| self.column_cost(j) as usize).collect();
+        let total: usize = cost.iter().sum();
+        let fill = |j0: usize, cols: MatMut<'_, f64>| {
+            let mut cols = cols;
+            let mut g = [0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
+            for c in 0..cols.ncols() {
+                let j = j0 + c;
+                let col = cols.as_mut().col_mut(c).try_as_col_major_mut().unwrap().as_slice_mut();
+                self.fill_column(j, &kptr, &kk, col, &mut g);
+            }
+        };
+        if workers <= 1 || total < 1 << 16 {
+            fill(0, out.as_mut());
+            return;
+        }
+        let nchunk = workers * 4;
+        let mut bounds = vec![0usize];
+        let mut acc = 0usize;
+        for j in 0..m {
+            acc += cost[j];
+            if acc * nchunk >= total * bounds.len() && bounds.len() < nchunk {
+                bounds.push(j + 1);
+            }
+        }
+        if *bounds.last().unwrap() != m {
+            bounds.push(m);
+        }
+        let mut chunks: Vec<(usize, MatMut<'_, f64>)> = Vec::new();
+        let mut rem = out.as_mut();
+        for w in bounds.windows(2) {
+            let (left, right) = rem.split_at_col_mut(w[1] - w[0]);
+            chunks.push((w[0], left));
+            rem = right;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let chunks: Vec<std::sync::Mutex<Option<(usize, MatMut<'_, f64>)>>> =
+            chunks.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= chunks.len() {
+                        break;
+                    }
+                    let (j0, cols) = chunks[i].lock().unwrap().take().unwrap();
+                    fill(j0, cols);
+                });
+            }
+        });
+    }
 }
 impl SparseSchur {
     pub fn new(form: &BlockPsdEquality) -> Result<Self> {
+        Self::new_with_small_side(form, small_side_limit())
+    }
+
+    /// As `new`, with blocks of side up to `small_side` assembled by `SmallPart`.
+    pub(crate) fn new_with_small_side(form: &BlockPsdEquality, small_side: usize) -> Result<Self> {
         form.validate()?;
         let m = form.b.len();
         let mut locations = Vec::new();
@@ -87,7 +591,7 @@ impl SparseSchur {
                 value: v,
             });
         }
-        Ok(Self {
+        let mut schur = Self {
             m,
             blocks: rows
                 .into_iter()
@@ -116,15 +620,65 @@ impl SparseSchur {
                         .filter(|(_, (rs, _, _))| !rs.is_empty())
                         .map(|(col, (rows, r, val))| ColBucket { col, rows, r, val })
                         .collect();
+                    let mut seen = vec![false; side];
+                    let touched: Vec<Vec<usize>> = general
+                        .iter()
+                        .map(|(_, entries)| {
+                            // First-appearance order, as the serial dense GEMM
+                            // builds it, so threaded assembly is bitwise equal.
+                            let mut indices: Vec<usize> = Vec::new();
+                            for index in entries.iter().flat_map(|e| [e.row, e.col]) {
+                                if !seen[index] {
+                                    seen[index] = true;
+                                    indices.push(index);
+                                }
+                            }
+                            for &index in &indices {
+                                seen[index] = false;
+                            }
+                            indices
+                        })
+                        .collect();
+                    let mut targets =
+                        singletons.len() + general.iter().map(|(_, e)| e.len()).sum::<usize>();
+                    let kernels = general
+                        .iter()
+                        .zip(&touched)
+                        .map(|((_, entries), touched)| {
+                            let kernel =
+                                RowKernel::choose(side, entries.len(), touched.len(), targets);
+                            targets -= entries.len();
+                            kernel
+                        })
+                        .collect();
+                    let dense_kernel = if !general.is_empty()
+                        && side >= SMALL_BLOCK_SIDE
+                        && singletons.len() + general.len() >= DENSE_GEMM_MIN_ROWS
+                    {
+                        RowKernel::Gemm
+                    } else {
+                        RowKernel::Pairs
+                    };
                     Block {
                         side,
+                        dense_kernel,
                         rows: general,
                         singletons,
                         sing_buckets,
+                        touched,
+                        kernels,
                     }
                 })
                 .collect(),
-        })
+            diag: DiagPart::default(),
+            small: SmallPart::default(),
+        };
+        schur.diag = DiagPart::new(m, &schur.blocks);
+        // HF_NO_SMALL=1 keeps the pair loop for small blocks (bitwise equal to the serial path).
+        if std::env::var_os("HF_NO_SMALL").is_none() {
+            schur.small = SmallPart::new(m, &schur.blocks, &schur.diag.fast, small_side);
+        }
+        Ok(schur)
     }
     /// Allocate and assemble the full symmetric Schur matrix under `max_bytes`.
     pub fn assemble_blocks(&self, scaling: &PsdBlockDiagonal, max_bytes: usize) -> Result<Matrix> {
@@ -160,7 +714,7 @@ impl SparseSchur {
     }
 
     /// Lower-triangle block assembly with optional thread-level parallelism across
-    /// disjoint singleton columns.
+    /// disjoint singleton columns and across general rows.
     pub(crate) fn assemble_blocks_lower_parallel_into(
         &self,
         scaling: &PsdBlockDiagonal,
@@ -192,43 +746,20 @@ impl SparseSchur {
         for j in 0..self.m {
             out.col_as_slice_mut(j)[j..].fill(0.0);
         }
-        // Each worker scans row supports and starts a sequential contraction.
-        // Keep a few hundred output columns per worker on modest Schur systems.
-        let workers = threads.max(1).min(self.m.div_ceil(256).max(2));
-        // Many small blocks often share equality rows. Assign columns to
-        // workers so no contribution needs a lock or a second dense matrix.
-        if workers > 1
-            && self.m >= 128
-            && self.blocks.len() >= 4
-            && self.blocks.iter().all(|b| b.side < 16)
-        {
-            return crate::parallel::dense_columns(out, workers, |first, mut panel| {
-                let cols = first..first + panel.ncols();
-                for (block, &w) in self.blocks.iter().zip(blocks) {
-                    for (q, (j, b)) in block.singletons.iter().enumerate() {
-                        if cols.contains(j) {
-                            let mut col = panel.as_mut().col_mut(*j - first);
-                            for (i, a) in &block.singletons[q..] {
-                                let coef = a.value * b.value;
-                                col[*i] += 2.0
-                                    * (coef * w[(a.row, b.row)] * w[(a.col, b.col)]
-                                        + coef * w[(a.row, b.col)] * w[(a.col, b.row)]);
-                            }
-                        }
-                    }
-                    general_pairs(block, w, cols.clone(), |i, j, value| {
-                        panel[(i, j - first)] += value;
-                        Ok(())
-                    })?;
-                }
-                for j in 0..panel.ncols() {
-                    let col = panel.as_ref().col(j).try_as_col_major().unwrap().as_slice();
-                    crate::finite(&col[first + j..], "Schur contraction")?;
-                }
-                Ok(())
-            });
+        let workers = threads.max(1);
+        if !self.small.is_empty() {
+            self.small.assemble_lower(blocks, out, workers);
         }
-        for (block, &w) in self.blocks.iter().zip(blocks) {
+        for (index, (block, &w)) in self.blocks.iter().zip(blocks).enumerate() {
+            if self.small.fast.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.diag.is_fast(index) {
+                if let Some(run) = self.diag.run_starting_at(index) {
+                    self.diag.assemble_run(run, blocks, out, workers);
+                }
+                continue;
+            }
             let n_sing = block.singletons.len();
             if workers > 1 && n_sing >= 128 {
                 let mut rem = out.as_mut();
@@ -299,13 +830,10 @@ impl SparseSchur {
                     }
                 }
             }
-            if !block.rows.is_empty() && block.side >= 16 && (n_sing + block.rows.len()) >= 32 {
+            if block.dense_kernel == RowKernel::Gemm {
                 accumulate_general_via_gemm(block, w, out, workers);
             } else {
-                general_pairs(block, w, 0..self.m, |i, j, v| {
-                    out[(i, j)] += v;
-                    Ok(())
-                })?;
+                accumulate_general_pairs_dense(block, w, out);
             }
         }
         for j in 0..self.m {
@@ -319,13 +847,25 @@ impl SparseSchur {
         &self,
         abort_if_nnz_exceeds: Option<usize>,
     ) -> Option<Vec<Vec<usize>>> {
+        self.row_cooccurrence_excluding(&[], abort_if_nnz_exceeds)
+    }
+
+    /// Row co-occurrence of the blocks not marked in `exclude` (indexed by
+    /// block; an empty slice excludes none).
+    pub(crate) fn row_cooccurrence_excluding(
+        &self,
+        exclude: &[bool],
+        abort_if_nnz_exceeds: Option<usize>,
+    ) -> Option<Vec<Vec<usize>>> {
         if self.blocks.len() <= 1 || self.m == 0 {
             return None;
         }
         let block_rows: Vec<Vec<usize>> = self
             .blocks
             .iter()
-            .map(|b| {
+            .enumerate()
+            .filter(|(b, _)| !exclude.get(*b).copied().unwrap_or(false))
+            .map(|(_, b)| {
                 let mut rs: Vec<usize> = b
                     .singletons
                     .iter()
@@ -344,7 +884,11 @@ impl SparseSchur {
         )
     }
 
-    /// Assemble directly into a sparse lower-triangle Schur solver without allocating dense storage.
+    /// Assembles the lower Schur triangle into sparse storage by column
+    /// panels (`SparseSchurSolver::assemble`). General rows use the kernel
+    /// chosen for them in `new`; a row's value for a singleton row above it
+    /// lands in that singleton's column and is formed by pair contraction in
+    /// the panel that owns the column.
     pub(crate) fn assemble_blocks_sparse_into(
         &self,
         scaling: &PsdBlockDiagonal,
@@ -361,6 +905,8 @@ impl SparseSchur {
             }
         }
         sparse.assemble(|mut panel| {
+            let cols = panel.range();
+            let mut work = GeneralRowWork::default();
             for (block, w) in self.blocks.iter().zip(blocks) {
                 for q in 0..block.singletons.len() {
                     let (j, b) = &block.singletons[q];
@@ -375,7 +921,27 @@ impl SparseSchur {
                         }
                     });
                 }
-                general_pairs(block, w, panel.range(), |i, j, v| panel.add_entry(i, j, v))?;
+                for (p, (j, entries)) in block.rows.iter().enumerate() {
+                    let j = *j;
+                    let above = block.singletons.partition_point(|(i, _)| *i < j);
+                    for (i, a) in &block.singletons[..above] {
+                        if cols.contains(i) {
+                            let value = entries.iter().map(|b| pair_contraction(a, b, w)).sum();
+                            panel.add_entry(j, *i, value)?;
+                        }
+                    }
+                    if !cols.contains(&j) {
+                        continue;
+                    }
+                    general_row_values(block, w, p, block.kernels[p], &mut work);
+                    panel.with_col(j, |col| {
+                        for (i, &value) in row_targets(block, p).zip(&work.vals) {
+                            if i >= j {
+                                col[i] += value;
+                            }
+                        }
+                    });
+                }
             }
             Ok(())
         })
@@ -497,18 +1063,84 @@ fn accumulate_singleton_col(
     }
 }
 
-fn general_pairs(
-    block: &Block,
-    w: &Matrix,
-    cols: std::ops::Range<usize>,
-    mut add: impl FnMut(usize, usize, f64) -> Result<()>,
-) -> Result<()> {
+/// Reusable buffers for `general_row_values`.
+#[derive(Default)]
+struct GeneralRowWork {
+    slot: Vec<usize>,
+    // (A_j W) restricted to touched rows, row-major |T| x side.
+    vt: Vec<f64>,
+    // Its transpose, so that each column of A_j W is contiguous.
+    vc: Vec<f64>,
+    // W[T, :] transposed (side x |T| row-major), or W[:, T] for the GEMM.
+    u: Vec<f64>,
+    m: Vec<f64>,
+    // Values for the current source row, in `row_targets` order.
+    vals: Vec<f64>,
+}
+
+/// Grow `buffer` to at least `len` without clearing reused contents.
+fn scratch(buffer: &mut Vec<f64>, len: usize) -> &mut [f64] {
+    if buffer.len() < len {
+        buffer.resize(len, 0.0);
+    }
+    &mut buffer[..len]
+}
+
+/// One coefficient-pair term of `<A_a, W A_b W>` (F3).
+#[inline]
+fn pair_contraction(a: &Entry, b: &Entry, w: &Matrix) -> f64 {
+    let coefficient = a.value * b.value;
+    match (a.row == a.col, b.row == b.col) {
+        (true, true) => coefficient * w[(a.row, b.row)] * w[(a.row, b.row)],
+        (true, false) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.row, b.col)]),
+        (false, true) => 2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.row)]),
+        (false, false) => {
+            2.0 * (coefficient * w[(a.row, b.row)] * w[(a.col, b.col)]
+                + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
+        }
+    }
+}
+
+/// Schur rows that receive a value from general row `p`: every singleton row
+/// of the block, then the general rows from `p` on (`general_row_values` order).
+fn row_targets(block: &Block, p: usize) -> impl Iterator<Item = usize> + '_ {
+    block
+        .singletons
+        .iter()
+        .map(|(i, _)| *i)
+        .chain(block.rows[p..].iter().map(|(i, _)| *i))
+}
+
+/// Contract `<A_i, M>` for the targets of general row `p`, where `m(r, c)`
+/// reads the symmetric `M = W A_j W` at `r <= c`.
+#[inline]
+fn target_values(block: &Block, p: usize, m: impl Fn(usize, usize) -> f64, vals: &mut Vec<f64>) {
+    vals.extend(
+        block
+            .singletons
+            .iter()
+            .map(|(_, a)| 2.0 * a.value * m(a.row, a.col)),
+    );
+    vals.extend(block.rows[p..].iter().map(|(_, ai)| {
+        ai.iter()
+            .map(|a| {
+                if a.row == a.col {
+                    a.value * m(a.row, a.row)
+                } else {
+                    2.0 * a.value * m(a.row, a.col)
+                }
+            })
+            .fold(0.0, |acc, x| acc + x)
+    }));
+}
+
+/// Serial dense lower-triangle pair contraction of the general rows of a
+/// small block (the loops of the previous release, unchanged; calling
+/// `pair_contraction` here measured slower on many small blocks).
+#[inline(always)]
+fn accumulate_general_pairs_dense(block: &Block, w: &Matrix, out: &mut Matrix) {
     for (i, a) in &block.singletons {
         for (j, entries) in &block.rows {
-            let col = (*i).min(*j);
-            if !cols.contains(&col) {
-                continue;
-            }
             let mut value = 0.0;
             for b in entries {
                 let coefficient = a.value * b.value;
@@ -519,15 +1151,12 @@ fn general_pairs(
                         + coefficient * w[(a.row, b.col)] * w[(a.col, b.row)])
                 };
             }
-            add((*i).max(*j), col, value)?;
+            let (row, col) = ((*i).max(*j), (*i).min(*j));
+            out[(row, col)] += value;
         }
     }
     for (p, (i, ai)) in block.rows.iter().enumerate() {
         for (j, aj) in &block.rows[..=p] {
-            let col = (*i).min(*j);
-            if !cols.contains(&col) {
-                continue;
-            }
             let mut value = 0.0;
             for a in ai {
                 for b in aj {
@@ -548,12 +1177,15 @@ fn general_pairs(
                     value += contraction;
                 }
             }
-            add((*i).max(*j), col, value)?;
+            let (row, col) = ((*i).max(*j), (*i).min(*j));
+            out[(row, col)] += value;
         }
     }
-    Ok(())
 }
 
+/// Dense lower-triangle assembly of the general rows of a block by one
+/// triangular GEMM per row (upstream v0.1.2: rows split over `workers`, values
+/// scattered in row order, so the result does not depend on the thread count).
 fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix, workers: usize) {
     let rows = block.rows.len();
     let scatter = |out: &mut Matrix, p: usize, values: &[f64]| {
@@ -699,6 +1331,107 @@ fn general_contractions(
     }
 }
 
+/// Fill `work.vals` with the contributions of general row `p` of the block to
+/// its `row_targets`, using `kernel`.
+fn general_row_values(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    kernel: RowKernel,
+    work: &mut GeneralRowWork,
+) {
+    let side = block.side;
+    let entries = &block.rows[p].1;
+    let touched = &block.touched[p];
+    work.vals.clear();
+    if kernel == RowKernel::Pairs {
+        work.vals.extend(block.singletons.iter().map(|(_, a)| {
+            entries
+                .iter()
+                .map(|b| pair_contraction(a, b, w))
+                .fold(0.0, |acc, x| acc + x)
+        }));
+        work.vals.extend(block.rows[p..].iter().map(|(_, ai)| {
+            let mut value = 0.0;
+            for a in ai {
+                for b in entries {
+                    value += pair_contraction(a, b, w);
+                }
+            }
+            value
+        }));
+        return;
+    }
+    if work.slot.len() != side {
+        work.slot.clear();
+        work.slot.resize(side, usize::MAX);
+    }
+    // V = A_j W on the touched rows T. Off-diagonal entries are symmetric.
+    let mr = touched.len();
+    for (local, &index) in touched.iter().enumerate() {
+        work.slot[index] = local;
+    }
+    let vt = scratch(&mut work.vt, mr * side);
+    vt.fill(0.0);
+    for e in entries {
+        let row = work.slot[e.row];
+        let target = &mut vt[row * side..(row + 1) * side];
+        for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.col)) {
+            *dst += e.value * src;
+        }
+        if e.row != e.col {
+            let col = work.slot[e.col];
+            let target = &mut vt[col * side..(col + 1) * side];
+            for (dst, &src) in target.iter_mut().zip(w.col_as_slice(e.row)) {
+                *dst += e.value * src;
+            }
+        }
+    }
+    for &index in touched {
+        work.slot[index] = usize::MAX;
+    }
+    // Every entry of u (and vc) is overwritten below, so reuse without zeroing.
+    let u = scratch(&mut work.u, side * mr);
+    if kernel == RowKernel::Gemm {
+        for (local, &index) in touched.iter().enumerate() {
+            u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
+        }
+        let m = scratch(&mut work.m, side * side);
+        triangular_matmul(
+            MatMut::from_column_major_slice_mut(m, side, side),
+            BlockStructure::TriangularUpper,
+            Accum::Replace,
+            MatRef::from_column_major_slice(u, side, mr),
+            BlockStructure::Rectangular,
+            MatRef::from_row_major_slice(&work.vt[..mr * side], mr, side),
+            BlockStructure::Rectangular,
+            1.0,
+            Par::Seq,
+        );
+        let m = &work.m;
+        // Only the upper triangle is formed; svec entries have row <= col.
+        target_values(block, p, |r, c| m[r + c * side], &mut work.vals);
+    } else {
+        let vc = scratch(&mut work.vc, side * mr);
+        for (local, &index) in touched.iter().enumerate() {
+            let row = &work.vt[local * side..(local + 1) * side];
+            for (c, &v) in row.iter().enumerate() {
+                vc[c * mr + local] = v;
+            }
+            for (r, &v) in w.col_as_slice(index).iter().enumerate() {
+                u[r * mr + local] = v;
+            }
+        }
+        let (u, vc) = (&work.u, &work.vc);
+        target_values(
+            block,
+            p,
+            |r, c| crate::linalg::dot(&u[r * mr..(r + 1) * mr], &vc[c * mr..(c + 1) * mr]),
+            &mut work.vals,
+        );
+    }
+}
+
 fn add_entry<const LOWER_ONLY: bool>(
     out: &mut Matrix,
     i: usize,
@@ -812,7 +1545,7 @@ mod lower_tests {
     }
 
     #[test]
-    fn lower_assembly_matches_symmetric_bits_and_factorization_ignores_poisoned_upper() {
+    fn lower_assembly_matches_symmetric_and_factorization_ignores_poisoned_upper() {
         let (form, mut scaling) = fixture();
         let kernel = SparseSchur::new(&form).unwrap();
         assert!(
@@ -842,9 +1575,10 @@ mod lower_tests {
                     assert!(symmetric[(i, j)].is_finite());
                     assert_eq!(symmetric[(i, j)].to_bits(), symmetric[(j, i)].to_bits());
                     if i >= j {
-                        assert_eq!(
-                            lower[(i, j)].to_bits(),
-                            symmetric[(i, j)].to_bits(),
+                        // Lower assembly may use F1/F2 kernels with different rounding.
+                        let (actual, expected) = (lower[(i, j)], symmetric[(i, j)]);
+                        assert!(
+                            (actual - expected).abs() <= 1e-13 * (1. + expected.abs()),
                             "lower mismatch at ({i},{j}), generation {generation}"
                         );
                     } else {
@@ -868,7 +1602,7 @@ mod lower_tests {
             let expected = reference.solve(&rhs).unwrap();
             let product = operator(&form, &mut scaling, &actual);
             for i in 0..m {
-                assert_eq!(actual[i].to_bits(), expected[i].to_bits());
+                assert!((actual[i] - expected[i]).abs() < 1e-12 * (1. + expected[i].abs()));
                 assert!((actual[i] - known[i]).abs() < 2e-11);
                 assert!((product[i] - rhs[i]).abs() < 2e-11 * (1. + rhs[i].abs()));
             }
@@ -920,13 +1654,73 @@ mod lower_tests {
             .unwrap();
         for j in 0..m {
             for i in j..m {
-                assert_eq!(lower[(i, j)].to_bits(), symmetric[(i, j)].to_bits());
+                let (actual, expected) = (lower[(i, j)], symmetric[(i, j)]);
+                assert!((actual - expected).abs() <= 1e-13 * (1. + expected.abs()));
             }
         }
     }
 
     #[test]
-    fn bucketed_singletons_and_gemm_general_match_reference_serial_and_parallel() {
+    fn every_row_kernel_matches_reference_dense_and_sparse() {
+        let (form, mut scaling) = fixture();
+        update_scaling(&mut scaling, 3);
+        let m = form.b.len();
+        let mut reference = Matrix::zeros(m, m);
+        SparseSchur::new(&form)
+            .unwrap()
+            .assemble_blocks_into(&scaling, &mut reference)
+            .unwrap();
+        let all_rows: Vec<Vec<usize>> = (0..m).map(|j| (j..m).collect()).collect();
+        for kernel in [RowKernel::Pairs, RowKernel::Products, RowKernel::Gemm] {
+            let mut forced = SparseSchur::new(&form).unwrap();
+            for block in &mut forced.blocks {
+                block.kernels.fill(kernel);
+                block.dense_kernel = kernel;
+            }
+            assert!(forced.blocks.iter().any(|b| !b.rows.is_empty()));
+            let mut lower = Matrix::zeros(m, m);
+            forced
+                .assemble_blocks_lower_into(&scaling, &mut lower)
+                .unwrap();
+            let mut sparse =
+                crate::schur_factor::SparseSchurSolver::try_new(m, &all_rows, MAX_SCHUR_BYTES, 1)
+                    .unwrap();
+            forced
+                .assemble_blocks_sparse_into(&scaling, &mut sparse)
+                .unwrap();
+            sparse.factorize().unwrap();
+            let dense = crate::linalg::SpdFactor::from_checked_symmetric(&reference).unwrap();
+            let rhs = Matrix::from_fn(m, 1, |i, _| i as f64 / 3. - 1.);
+            let mut from_sparse = rhs.clone();
+            sparse.solve_in_place(&mut from_sparse).unwrap();
+            let from_dense = dense.solve_matrix(&rhs).unwrap();
+            for j in 0..m {
+                for i in j..m {
+                    let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
+                    assert!(
+                        (actual - expected).abs() <= 1e-13 * (1. + expected.abs()),
+                        "{kernel:?} ({i},{j}): {actual} != {expected}"
+                    );
+                }
+                let (actual, expected) = (from_sparse[(j, 0)], from_dense[(j, 0)]);
+                assert!((actual - expected).abs() <= 1e-11 * (1. + expected.abs()));
+            }
+        }
+    }
+
+    #[test]
+    fn row_kernel_choice_follows_row_density() {
+        // Few targets favour pair contraction; dense rows against many targets
+        // favour products, and the GEMM once most of W A_j W is needed.
+        assert_eq!(RowKernel::choose(76, 2, 3, 40), RowKernel::Pairs);
+        // Small blocks keep pair contraction, whatever the row density.
+        assert_eq!(RowKernel::choose(11, 60, 11, 5_000), RowKernel::Pairs);
+        assert_eq!(RowKernel::choose(76, 80, 60, 400), RowKernel::Products);
+        assert_eq!(RowKernel::choose(76, 300, 76, 12_000), RowKernel::Gemm);
+    }
+
+    #[test]
+    fn bucketed_singletons_and_general_rows_match_reference_serial_and_parallel() {
         let side = 20usize;
         let width = side * (side + 1) / 2;
         let svec_of = |i: usize, j: usize| {
@@ -996,14 +1790,25 @@ mod lower_tests {
             .unwrap();
 
         let poison = f64::from_bits(0x7ff8_0000_0000_0055);
-        for threads in [1usize, 2usize] {
+        // Two or more threads split both singleton columns and general rows
+        // (each general row is a source for singletons on both sides of it).
+        let general = kernel.blocks[0].rows.len();
+        assert!(general >= 8, "fixture needs enough general rows to split");
+        let mut serial = None;
+        for threads in [1usize, 2, 3, 4] {
             let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { -123.0 });
             kernel
                 .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
                 .unwrap();
+            let serial = serial.get_or_insert_with(|| lower.clone());
             for j in 0..m {
                 for i in 0..m {
                     if i >= j {
+                        assert_eq!(
+                            lower[(i, j)].to_bits(),
+                            serial[(i, j)].to_bits(),
+                            "threads={threads} differs from serial at ({i},{j})"
+                        );
                         let expected = reference[(i, j)];
                         let actual = lower[(i, j)];
                         let diff = (actual - expected).abs();
@@ -1018,4 +1823,126 @@ mod lower_tests {
             }
         }
     }
+
+    /// Gram blocks of the given sides plus pseudo-random sparse rows; every
+    /// scaling block gets a distinct SPD value.
+    fn diag_fixture(blocks: &[usize], m: usize) -> (BlockPsdEquality, PsdBlockDiagonal) {
+        let ncols: usize = blocks.iter().map(|&n| n * (n + 1) / 2).sum();
+        let mut b_matrix = crate::SparseCoo {
+            shape: [m, ncols],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for col in 0..ncols {
+            for row in 0..m {
+                let h = (row * 2_654_435_761 + col * 40_503 + 17) % 97;
+                if h < 25 {
+                    b_matrix.row.push(row);
+                    b_matrix.col.push(col);
+                    b_matrix.value.push((h as f64 - 12.) / 7.);
+                }
+            }
+        }
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.; m],
+            c: vec![0.; ncols],
+            scales: crate::expected_scales(blocks, ncols).unwrap(),
+            blocks: blocks.to_vec(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let mut scaling = PsdBlockDiagonal::identity(blocks).unwrap();
+        for (b, &n) in blocks.iter().enumerate() {
+            let values: Vec<_> = (0..n * n)
+                .map(|t| {
+                    let (i, j) = (t % n, t / n);
+                    let off = 0.1 / (1 + i + j) as f64;
+                    if i == j {
+                        0.4 + (b % 11) as f64 / 7. + off
+                    } else {
+                        off
+                    }
+                })
+                .collect();
+            scaling.set_block_column_major(b, &values).unwrap();
+        }
+        (form, scaling)
+    }
+
+    #[test]
+    fn scalar_block_assembly_matches_pair_loop_at_every_thread_count() {
+        let m = 120;
+        // One run of 1x1 blocks between Gram blocks, and four runs separated by
+        // Gram blocks, mixing column-assembled (large) and pair-loop (small) runs.
+        let contiguous: Vec<usize> = [vec![3], vec![1; 400], vec![4, 2]].concat();
+        let mixed: Vec<usize> = [
+            vec![1; 200],
+            vec![3],
+            vec![1; 5],
+            vec![2],
+            vec![1; 250],
+            vec![4],
+            vec![1; 3],
+        ]
+        .concat();
+        for (blocks, runs) in [(contiguous, 1), (mixed, 4)] {
+            let (form, scaling) = diag_fixture(&blocks, m);
+            let kernel = SparseSchur::new(&form).unwrap();
+            let diag = &kernel.diag;
+            assert_eq!(
+                diag.block_of.len(),
+                blocks.iter().filter(|&&n| n == 1).count()
+            );
+            assert_eq!(diag.runs.len(), runs);
+            let work = |run: &std::ops::Range<usize>| {
+                run.clone()
+                    .map(|k| {
+                        (diag.kptr[k + 1] - diag.kptr[k]) * (diag.kptr[k + 1] - diag.kptr[k] + 1)
+                            / 2
+                    })
+                    .sum::<usize>()
+            };
+            // The column split (threaded or not) is exercised; so is the pair loop
+            // when there are several runs.
+            assert!(
+                diag.runs
+                    .iter()
+                    .any(|r| work(r) >= DiagPart::COLUMN_MIN_WORK)
+            );
+            assert_eq!(
+                diag.runs
+                    .iter()
+                    .any(|r| work(r) < DiagPart::COLUMN_MIN_WORK),
+                runs > 1
+            );
+            let mut reference = Matrix::zeros(m, m);
+            kernel
+                .assemble_blocks_into(&scaling, &mut reference)
+                .unwrap();
+            let poison = f64::from_bits(0x7ff8_0000_0000_0077);
+            for threads in [1usize, 3, 8] {
+                let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { 5. });
+                kernel
+                    .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
+                    .unwrap();
+                for j in 0..m {
+                    for i in 0..m {
+                        let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
+                        if i < j {
+                            assert_eq!(actual.to_bits(), poison.to_bits(), "upper was touched");
+                        } else {
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "threads={threads} ({i},{j}): {actual} vs {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
