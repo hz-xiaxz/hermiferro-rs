@@ -292,7 +292,12 @@ fn select_sparse(
     let dense_lower = eq.saturating_mul(eq + 1) / 2;
     // Patterns denser than this cannot win against dense storage.
     let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
-    let asm_work = assembler.sparse_plan(&[]).map(|p| p.work).ok()?;
+    let plan0 = assembler.sparse_plan(&[]).ok()?;
+    let asm_work = plan0.work;
+    if schur_log() {
+        eprintln!("HF_SCHUR assembly work {asm_work:.3e}, deferred entries {}", plan0.deferred);
+    }
+    drop(plan0);
     let dense_cost = cost::dense(eq, asm_work, threads);
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
@@ -602,6 +607,11 @@ impl SchurBackend for BlockKktBackend {
                 crate::prof::add(crate::prof::FACTOR, __t1);
                 if schur_log() {
                     let t = st.split.timings;
+                    let ph = *self.assembler.last_phase.lock().unwrap();
+                    eprintln!(
+                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3}",
+                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5]
+                    );
                     eprintln!(
                         "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} {}",
                         st.split.rank(),

@@ -116,6 +116,9 @@ impl RowKernel {
 pub(crate) struct SparsePlan {
     /// Total estimated assembly work (`cost` summed).
     pub(crate) work: f64,
+    /// Contributions to rows above the source column (applied after the
+    /// column-parallel pass).
+    pub(crate) deferred: usize,
     m: usize,
     /// Per `DiagPart` coordinate: left out (split off as a dense column).
     diag_skip: Vec<bool>,
@@ -134,6 +137,9 @@ pub(crate) struct SparsePlan {
 }
 
 pub struct SparseSchur {
+    /// Seconds per phase of the last sparse assembly, summed over workers:
+    /// scalar, small, singleton, general rows, gather, deferred (serial).
+    pub(crate) last_phase: std::sync::Mutex<[f64; 6]>,
     m: usize,
     blocks: Vec<Block>,
     diag: DiagPart,
@@ -589,6 +595,7 @@ impl SparseSchur {
             });
         }
         let mut schur = Self {
+            last_phase: std::sync::Mutex::new([0.0; 6]),
             m,
             blocks: rows
                 .into_iter()
@@ -966,9 +973,19 @@ impl SparseSchur {
             }
             (ptr, ent)
         };
+        let mut deferred = 0usize;
+        for (b, block) in self.blocks.iter().enumerate() {
+            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            for (j, _) in &block.rows {
+                deferred += block.singletons.partition_point(|(i, _)| *i < *j);
+            }
+        }
         let (gptr, gent) = flatten(per_row_g);
         let (sptr, sent) = flatten(per_row_s);
         Ok(SparsePlan {
+            deferred,
             work: cost.iter().sum(),
             m,
             dense_kernels: std::env::var("HF_SPARSE_KERNEL").as_deref() == Ok("dense"),
@@ -1050,6 +1067,9 @@ impl SparseSchur {
             chunks.push(std::sync::Mutex::new(Some((edge[0], edge[1], left))));
             rest = right;
         }
+        let chunk_deferred: Vec<std::sync::Mutex<Vec<(usize, usize, f64)>>> =
+            (0..chunks.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let phase = std::sync::Mutex::new([0.0f64; 6]);
         let fill_chunk = |j0: usize,
                           j1: usize,
                           vals: &mut [f64],
@@ -1057,9 +1077,11 @@ impl SparseSchur {
                           work: &mut GeneralRowWork,
                           g: &mut [f64],
                           cursors: &mut Vec<usize>,
-                          deferred: &mut Vec<(usize, usize, f64)>| {
+                          deferred: &mut Vec<(usize, usize, f64)>,
+                          tt: &mut [f64; 6]| {
             let base = col_ptr[j0];
             for j in j0..j1 {
+                let t0 = std::time::Instant::now();
                 if !self.diag.jptr.is_empty() {
                     let d = &self.diag;
                     for &(k, a, pos) in &d.jent[d.jptr[j]..d.jptr[j + 1]] {
@@ -1072,9 +1094,13 @@ impl SparseSchur {
                         }
                     }
                 }
+                let t1 = std::time::Instant::now();
+                tt[0] += (t1 - t0).as_secs_f64();
                 if !self.small.is_empty() {
                     self.small.fill_column(j, &small_ptr, &small_k, scratch, g);
                 }
+                let t2 = std::time::Instant::now();
+                tt[1] += (t2 - t1).as_secs_f64();
                 for &(b, q) in &plan.sent[plan.sptr[j]..plan.sptr[j + 1]] {
                     let block = &self.blocks[b as usize];
                     let w = blocks[b as usize];
@@ -1101,6 +1127,8 @@ impl SparseSchur {
                             coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
                     }
                 }
+                let t3 = std::time::Instant::now();
+                tt[2] += (t3 - t2).as_secs_f64();
                 for &(b, p) in &plan.gent[plan.gptr[j]..plan.gptr[j + 1]] {
                     let block = &self.blocks[b as usize];
                     let p = p as usize;
@@ -1118,11 +1146,14 @@ impl SparseSchur {
                         }
                     }
                 }
+                let t4 = std::time::Instant::now();
+                tt[3] += (t4 - t3).as_secs_f64();
                 for t in col_ptr[j]..col_ptr[j + 1] {
                     let r = row_idx[t];
                     vals[t - base] = scratch[r];
                     scratch[r] = 0.0;
                 }
+                tt[4] += t4.elapsed().as_secs_f64();
                 debug_assert!(
                     scratch.iter().all(|&x| x == 0.0),
                     "sparse Schur contribution outside the pattern in column {j}"
@@ -1133,12 +1164,13 @@ impl SparseSchur {
             let mut scratch = vec![0.0; m];
             let mut work = GeneralRowWork::default();
             let mut g = [0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
-            let mut deferred = Vec::new();
             let mut cursors = Vec::new();
-            for chunk in &chunks {
+            let mut tt = [0.0f64; 6];
+            for (c, chunk) in chunks.iter().enumerate() {
                 let Some((j0, j1, vals)) = chunk.lock().unwrap().take() else {
                     continue;
                 };
+                let mut deferred = chunk_deferred[c].lock().unwrap();
                 fill_chunk(
                     j0,
                     j1,
@@ -1148,34 +1180,40 @@ impl SparseSchur {
                     &mut g,
                     &mut cursors,
                     &mut deferred,
+                    &mut tt,
                 );
             }
-            deferred
+            let mut total = phase.lock().unwrap();
+            for (a, b) in total.iter_mut().zip(tt) {
+                *a += b;
+            }
         };
-        let mut deferred: Vec<(usize, usize, f64)> = if workers == 1 || chunks.len() <= 1 {
-            run_worker()
+        if workers == 1 || chunks.len() <= 1 {
+            run_worker();
         } else {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers.min(chunks.len()))
-                    .map(|_| scope.spawn(run_worker))
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().expect("sparse Schur assembly worker panicked"))
-                    .collect()
-            })
-        };
-        drop(chunks);
-        // Stable by source column (all entries of one column come from one worker).
-        deferred.sort_by_key(|&(_, j, _)| j);
-        for (i, j, value) in deferred {
-            // Lower-triangle entry (j, i): column i, row j > i.
-            let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
-            let pos = rows
-                .binary_search(&j)
-                .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
-            values[col_ptr[i] + pos] += value;
+                for _ in 0..workers.min(chunks.len()) {
+                    scope.spawn(run_worker);
+                }
+            });
         }
+        drop(chunks);
+        // Chunks hold increasing column ranges and each lists its entries in
+        // column order, so this order does not depend on the thread count.
+        let t5 = std::time::Instant::now();
+        for list in chunk_deferred {
+            for (i, j, value) in list.into_inner().unwrap() {
+                // Lower-triangle entry (j, i): column i, row j > i.
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                let pos = rows
+                    .binary_search(&j)
+                    .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
+                values[col_ptr[i] + pos] += value;
+            }
+        }
+        let mut tt = phase.into_inner().unwrap();
+        tt[5] = t5.elapsed().as_secs_f64();
+        *self.last_phase.lock().unwrap() = tt;
         crate::finite(values, "Schur contraction")
 
     }
