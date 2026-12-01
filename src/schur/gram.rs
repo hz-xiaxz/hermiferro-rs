@@ -46,10 +46,12 @@ pub(super) struct GramBlock {
     cost_rows: f64,
 }
 
-/// Gram panel time relative to the per-row kernels on `workers` threads: the
-/// panels scale better (per-block timings on pw_P3_n at 16 threads).
-fn gram_scale(workers: usize) -> f64 {
-    1.0 - 0.4 * ((workers.max(1) - 1) as f64 / 7.0).min(1.0)
+/// Gram panel time relative to the per-row kernels on `workers` threads.
+/// Kept at 1: a thread-dependent choice (Gram scaled by 0.6 at 16 threads,
+/// fitted on pw_P3_n) was 5% faster there but made the result depend on the
+/// thread count and ended pw_P3_n with a 100x larger relative gap (7e-9).
+fn gram_scale(_workers: usize) -> f64 {
+    1.0
 }
 
 /// Which kernel assembles a block on dense storage.
