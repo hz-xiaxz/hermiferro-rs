@@ -97,8 +97,8 @@ impl GramBlock {
         let side = block.side as f64;
         let t = side * (side + 1.0) / 2.0;
         let r = (block.rows.len() + block.singletons.len()) as f64;
-        let nnz = (block.rows.iter().map(|(_, e)| e.len()).sum::<usize>()
-            + block.singletons.len()) as f64;
+        let nnz = (block.rows.iter().map(|(_, e)| e.len()).sum::<usize>() + block.singletons.len())
+            as f64;
         let pairs = r * (r + 1.0) / 2.0;
         let mean = nnz / r.max(1.0);
         let touched = side.min(2.0 * mean);
@@ -226,11 +226,17 @@ impl GramBlock {
             mt.resize(k * n, 0.0);
             for &(r, c, v) in entries {
                 let (sr, sc) = (slot[r], slot[c]);
-                for (dst, &src) in mt[sr * n..(sr + 1) * n].iter_mut().zip(&l[c * n..(c + 1) * n]) {
+                for (dst, &src) in mt[sr * n..(sr + 1) * n]
+                    .iter_mut()
+                    .zip(&l[c * n..(c + 1) * n])
+                {
                     *dst += v * src;
                 }
                 if r != c {
-                    for (dst, &src) in mt[sc * n..(sc + 1) * n].iter_mut().zip(&l[r * n..(r + 1) * n]) {
+                    for (dst, &src) in mt[sc * n..(sc + 1) * n]
+                        .iter_mut()
+                        .zip(&l[r * n..(r + 1) * n])
+                    {
                         *dst += v * src;
                     }
                 }
@@ -254,7 +260,11 @@ impl GramBlock {
                 let base = pp * (pp + 1) / 2;
                 let col = &b[pp * n..pp * n + pp + 1];
                 for (p, (dst, &v)) in xq[base..=base + pp].iter_mut().zip(col).enumerate() {
-                    *dst = if p == pp { v } else { std::f64::consts::SQRT_2 * v };
+                    *dst = if p == pp {
+                        v
+                    } else {
+                        std::f64::consts::SQRT_2 * v
+                    };
                 }
             }
         }
@@ -295,77 +305,182 @@ impl GramBlock {
 
         let __form = __t.elapsed().as_secs_f64();
         let __pb = PrintGram(self.side, r, __form, std::time::Instant::now());
-        // Schur columns of the block's rows, in local order.
-        let mut cols: Vec<&mut [f64]> = Vec::with_capacity(r);
-        let mut rest = out.as_mut();
-        let mut offset = 0usize;
-        for &j in &self.rows {
-            let (_, right) = rest.split_at_col_mut(j - offset);
-            let (col, tail) = right.split_at_col_mut(1);
-            cols.push(
-                col.col_mut(0)
-                    .try_as_col_major_mut()
-                    .expect("Schur matrix columns are contiguous")
-                    .as_slice_mut(),
-            );
-            rest = tail;
-            offset = j + 1;
+        add_lower_panels(&self.rows, &x, t, out, workers);
+        true
+    }
+}
+
+/// Adds the lower triangle of `X X'` into `out` at the Schur indices `rows`
+/// (sorted, distinct), with `X` row-major `rows.len() x t`. Fixed-width
+/// column panels, each written by one thread, so the result is the same for
+/// every thread count.
+pub(super) fn add_lower_panels(
+    rows: &[usize],
+    x: &[f64],
+    t: usize,
+    out: &mut Matrix,
+    workers: usize,
+) {
+    let r = rows.len();
+    // Schur columns of the rows, in local order.
+    let mut cols: Vec<&mut [f64]> = Vec::with_capacity(r);
+    let mut rest = out.as_mut();
+    let mut offset = 0usize;
+    for &j in rows {
+        let (_, right) = rest.split_at_col_mut(j - offset);
+        let (col, tail) = right.split_at_col_mut(1);
+        cols.push(
+            col.col_mut(0)
+                .try_as_col_major_mut()
+                .expect("Schur matrix columns are contiguous")
+                .as_slice_mut(),
+        );
+        rest = tail;
+        offset = j + 1;
+    }
+    let mut panels: Vec<(usize, &mut [&mut [f64]])> = Vec::new();
+    let mut j0 = 0usize;
+    for chunk in cols.chunks_mut(PANEL) {
+        let width = chunk.len();
+        panels.push((j0, chunk));
+        j0 += width;
+    }
+    let run = |j0: usize, cols: &mut [&mut [f64]], buf: &mut Vec<f64>| {
+        let width = cols.len();
+        let height = r - j0;
+        buf.resize(height * width, 0.0);
+        // C' (width x height) = X[j0..j0 + width, :] X[j0.., :]': this
+        // orientation measured about 1.5x faster at 16 threads.
+        colmat::linalg::matmul::matmul(
+            MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&x[j0 * t..(j0 + width) * t], width, t),
+            MatRef::from_row_major_slice(&x[j0 * t..], height, t).transpose(),
+            1.0,
+            Par::Seq,
+        );
+        for (jj, col) in cols.iter_mut().enumerate() {
+            for ii in jj..height {
+                col[rows[j0 + ii]] += buf[jj + ii * width];
+            }
         }
-        let mut panels: Vec<(usize, &mut [&mut [f64]])> = Vec::new();
-        let mut j0 = 0usize;
-        for chunk in cols.chunks_mut(PANEL) {
-            let width = chunk.len();
-            panels.push((j0, chunk));
-            j0 += width;
+    };
+    let nworkers = workers.min(panels.len());
+    if nworkers <= 1 {
+        let mut buf = Vec::new();
+        for (j0, cols) in panels {
+            run(j0, cols, &mut buf);
         }
-        let x = &x;
-        let rows = &self.rows;
-        let run = |j0: usize, cols: &mut [&mut [f64]], buf: &mut Vec<f64>| {
-            let width = cols.len();
-            let height = r - j0;
-            buf.resize(height * width, 0.0);
-            // C' (width x height) = X[j0..j0 + width, :] X[j0.., :]': this
-            // orientation measured about 1.5x faster at 16 threads.
-            colmat::linalg::matmul::matmul(
-                MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
-                Accum::Replace,
-                MatRef::from_row_major_slice(&x[j0 * t..(j0 + width) * t], width, t),
-                MatRef::from_row_major_slice(&x[j0 * t..], height, t).transpose(),
-                1.0,
-                Par::Seq,
-            );
-            for (jj, col) in cols.iter_mut().enumerate() {
-                for ii in jj..height {
-                    col[rows[j0 + ii]] += buf[jj + ii * width];
+        return;
+    }
+    // Panels come in decreasing size; hand them out in that order.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let panels: Vec<std::sync::Mutex<Option<(usize, &mut [&mut [f64]])>>> = panels
+        .into_iter()
+        .map(|p| std::sync::Mutex::new(Some(p)))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..nworkers {
+            scope.spawn(|| {
+                let mut buf = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(panel) = panels.get(i) else { break };
+                    let (j0, cols) = panel.lock().unwrap().take().unwrap();
+                    run(j0, cols, &mut buf);
+                }
+            });
+        }
+    });
+}
+
+/// The longest columns of a run of 1x1 (orthant) blocks, assembled as one
+/// dense Gram product: with `x_ik = a_ik w_k` on the union `U` of their rows,
+/// their contribution `sum_k w_k^2 a_k a_k'` is the lower triangle of `X X'`
+/// at `U`. The run's remaining columns keep the sparse column fill.
+pub(super) struct DenseCols {
+    /// Local coordinates `k` taken here, increasing.
+    pub(super) ks: Vec<usize>,
+    /// Union of their rows, sorted.
+    rows: Vec<usize>,
+    /// Entries `(position in rows, a)` of `ks[c]` at `ptr[c]..ptr[c + 1]`.
+    ptr: Vec<usize>,
+    ent: Vec<(usize, f64)>,
+}
+
+impl DenseCols {
+    /// Columns of at least `tau` rows for the `tau` with the largest
+    /// estimated saving (ns on one core: 1.2 per sparse pair update, the
+    /// Gram panels at 30 GFlop/s), or `None` if no split saves time.
+    /// `HF_ORTH_DENSE=0` disables the split.
+    pub(super) fn choose(
+        m: usize,
+        run: std::ops::Range<usize>,
+        kptr: &[usize],
+        krow: &[usize],
+        kval: &[f64],
+    ) -> Option<Self> {
+        if std::env::var("HF_ORTH_DENSE").as_deref() == Ok("0") {
+            return None;
+        }
+        let len = |k: usize| kptr[k + 1] - kptr[k];
+        let mut stamp = vec![usize::MAX; m];
+        let mut best: Option<(f64, usize)> = None;
+        for (i, tau) in [64usize, 128, 256, 512, 1024, 2048].into_iter().enumerate() {
+            let (mut cols, mut union, mut saved) = (0usize, 0usize, 0.0f64);
+            for k in run.clone().filter(|&k| len(k) >= tau) {
+                cols += 1;
+                saved += 1.2 * (len(k) * (len(k) + 1) / 2) as f64;
+                for &j in &krow[kptr[k]..kptr[k + 1]] {
+                    if stamp[j] != i {
+                        stamp[j] = i;
+                        union += 1;
+                    }
                 }
             }
-        };
-        let nworkers = workers.min(panels.len());
-        if nworkers <= 1 {
-            let mut buf = Vec::new();
-            for (j0, cols) in panels {
-                run(j0, cols, &mut buf);
+            if cols < 8 {
+                continue;
             }
-            return true;
+            let u = union as f64;
+            let dense = 0.033 * u * u * cols as f64
+                + 0.5 * u * u
+                + u * cols as f64
+                + 2000.0 * (u / PANEL as f64).ceil();
+            let gain = saved - dense;
+            if gain > 0.0 && best.is_none_or(|(g, _)| gain > g) {
+                best = Some((gain, tau));
+            }
         }
-        // Panels come in decreasing size; hand them out in that order.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let panels: Vec<std::sync::Mutex<Option<(usize, &mut [&mut [f64]])>>> =
-            panels.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..nworkers {
-                scope.spawn(|| {
-                    let mut buf = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(panel) = panels.get(i) else { break };
-                        let (j0, cols) = panel.lock().unwrap().take().unwrap();
-                        run(j0, cols, &mut buf);
-                    }
-                });
+        let (_, tau) = best?;
+        let ks: Vec<usize> = run.filter(|&k| len(k) >= tau).collect();
+        let mut rows: Vec<usize> = ks
+            .iter()
+            .flat_map(|&k| krow[kptr[k]..kptr[k + 1]].iter().copied())
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut ptr = vec![0usize];
+        let mut ent = Vec::new();
+        for &k in &ks {
+            for (&j, &a) in krow[kptr[k]..kptr[k + 1]].iter().zip(&kval[kptr[k]..kptr[k + 1]]) {
+                ent.push((rows.binary_search(&j).unwrap(), a));
             }
-        });
-        true
+            ptr.push(ent.len());
+        }
+        Some(Self { ks, rows, ptr, ent })
+    }
+
+    /// Adds the columns' contribution; `w[k - first]` is the scaling of `k`.
+    pub(super) fn assemble(&self, w: &[f64], first: usize, out: &mut Matrix, workers: usize) {
+        let t = self.ks.len();
+        let mut x = vec![0.0; self.rows.len() * t];
+        for (c, &k) in self.ks.iter().enumerate() {
+            let wk = w[k - first];
+            for &(u, a) in &self.ent[self.ptr[c]..self.ptr[c + 1]] {
+                x[u * t + c] = a * wk;
+            }
+        }
+        add_lower_panels(&self.rows, &x, t, out, workers);
     }
 }
 
@@ -529,7 +644,10 @@ impl SmallGram {
             return true;
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let chunks: Vec<_> = chunks.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|c| std::sync::Mutex::new(Some(c)))
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..nworkers {
                 scope.spawn(|| {
@@ -586,7 +704,11 @@ mod tests {
                     }
                     continue;
                 }
-                let count = if next() % 3 == 0 { 1 } else { 1 + (next() % 6) as usize };
+                let count = if next() % 3 == 0 {
+                    1
+                } else {
+                    1 + (next() % 6) as usize
+                };
                 let mut cols: Vec<usize> = (0..count)
                     .map(|_| {
                         let (i, j) = loop {
@@ -639,7 +761,11 @@ mod tests {
             let values: Vec<f64> = (0..n)
                 .flat_map(|j| {
                     (0..n).map(move |i| {
-                        let diag = if definite || i != 0 { 1. + i as f64 / 9. } else { -0.5 };
+                        let diag = if definite || i != 0 {
+                            1. + i as f64 / 9.
+                        } else {
+                            -0.5
+                        };
                         v(i) * v(j) + if i == j { diag } else { 0. }
                     })
                 })
@@ -647,6 +773,78 @@ mod tests {
             s.set_block_column_major(b, &values).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn dense_orthant_columns_match_reference_and_every_thread_count() {
+        // One run of 300 1x1 blocks over 200 rows: 40 long columns (150 rows)
+        // taken by the dense split, the rest short.
+        let (m, n) = (200usize, 300usize);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut b_matrix = SparseCoo {
+            shape: [m, n],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for col in 0..n {
+            let len = if col % 7 == 3 && col < 7 * 40 { 150 } else { 1 + (next() % 12) as usize };
+            let mut rows: Vec<usize> = (0..len).map(|_| (next() % m as u64) as usize).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            for r in rows {
+                b_matrix.row.push(r);
+                b_matrix.col.push(col);
+                b_matrix.value.push(((next() % 2000) as f64 / 1000.) - 0.999);
+            }
+        }
+        let blocks = vec![1usize; n];
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.; m],
+            c: vec![0.; n],
+            scales: crate::expected_scales(&blocks, n).unwrap(),
+            blocks: blocks.clone(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let kernel = SparseSchur::new(&form).unwrap();
+        let taken = kernel.diag.dense.iter().flatten().map(|d| d.ks.len()).sum::<usize>();
+        assert!(taken >= 30, "dense split took {taken} columns");
+        let mut s = PsdBlockDiagonal::identity(&blocks).unwrap();
+        for b in 0..n {
+            s.set_block_column_major(b, &[0.5 + (b % 13) as f64 / 10.]).unwrap();
+        }
+        let mut reference = Matrix::zeros(m, m);
+        kernel.assemble_blocks_into(&s, &mut reference).unwrap();
+        let mut first: Option<Matrix> = None;
+        for threads in [1usize, 2, 7, 16] {
+            let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { 0.25 } else { 3. });
+            kernel
+                .assemble_blocks_lower_parallel_into(&s, &mut lower, threads)
+                .unwrap();
+            let first = first.get_or_insert_with(|| lower.clone());
+            for j in 0..m {
+                for i in 0..m {
+                    let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
+                    if i < j {
+                        assert_eq!(actual, 0.25);
+                        continue;
+                    }
+                    assert_eq!(actual.to_bits(), first[(i, j)].to_bits(), "threads={threads}");
+                    assert!(
+                        (actual - expected).abs() <= 1e-12 * (1. + expected.abs()),
+                        "threads={threads} ({i},{j}): {actual} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -664,11 +862,17 @@ mod tests {
         for b in kernel.gram.iter().flatten().filter(|b| b.side > 8) {
             assert!(b.rows.len() > 2 * super::PANEL, "rows {}", b.rows.len());
         }
-        assert!(kernel.blocks[..2].iter().all(|b| !b.singletons.is_empty() && !b.rows.is_empty()));
+        assert!(
+            kernel.blocks[..2]
+                .iter()
+                .all(|b| !b.singletons.is_empty() && !b.rows.is_empty())
+        );
         for definite in [true, false] {
             let scaling = scaling(&blocks, definite);
             let mut reference = Matrix::zeros(m, m);
-            kernel.assemble_blocks_into(&scaling, &mut reference).unwrap();
+            kernel
+                .assemble_blocks_into(&scaling, &mut reference)
+                .unwrap();
             let poison = f64::from_bits(0x7ff8_0000_0000_0099);
             let mut first: Option<Matrix> = None;
             for threads in [1usize, 2, 5, 16] {
@@ -684,7 +888,11 @@ mod tests {
                             assert_eq!(actual.to_bits(), poison.to_bits());
                             continue;
                         }
-                        assert_eq!(actual.to_bits(), first[(i, j)].to_bits(), "threads={threads}");
+                        assert_eq!(
+                            actual.to_bits(),
+                            first[(i, j)].to_bits(),
+                            "threads={threads}"
+                        );
                         assert!(
                             (actual - expected).abs() <= 1e-12 * (1. + expected.abs()),
                             "definite={definite} threads={threads} ({i},{j}): {actual} vs {expected}"
@@ -712,4 +920,3 @@ impl Drop for PrintGram {
         }
     }
 }
-

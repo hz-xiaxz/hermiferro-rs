@@ -136,6 +136,10 @@ struct DiagPart {
     jent: Vec<(usize, f64, usize)>,
     /// Maximal ranges of local coordinates whose blocks are consecutive.
     runs: Vec<std::ops::Range<usize>>,
+    /// Per run: its longest columns, assembled as one dense Gram product.
+    dense: Vec<Option<gram::DenseCols>>,
+    /// Whether local coordinate `k` is in a `dense` set.
+    dense_k: Vec<bool>,
 }
 
 impl DiagPart {
@@ -177,6 +181,17 @@ impl DiagPart {
         for r in per_row {
             d.jent.extend(r);
             d.jptr.push(d.jent.len());
+        }
+        d.dense_k = vec![false; d.block_of.len()];
+        d.dense = d
+            .runs
+            .iter()
+            .map(|run| gram::DenseCols::choose(m, run.clone(), &d.kptr, &d.krow, &d.kval))
+            .collect();
+        for cols in d.dense.iter().flatten() {
+            for &k in &cols.ks {
+                d.dense_k[k] = true;
+            }
         }
         d
     }
@@ -220,6 +235,9 @@ impl DiagPart {
                 .unwrap()
                 .as_slice_mut();
             for &(k, a, pos) in self.column_entries(run, j) {
+                if self.dense_k[k] {
+                    continue;
+                }
                 let wk = w[k - run.start];
                 for t in self.kptr[k] + pos..self.kptr[k + 1] {
                     // Same operands and order as the pair loop's (true, true) case.
@@ -260,6 +278,14 @@ impl DiagPart {
             }
             return;
         }
+        if let Some(cols) = self
+            .runs
+            .iter()
+            .position(|r| *r == run)
+            .and_then(|i| self.dense[i].as_ref())
+        {
+            cols.assemble(&w, run.start, out, workers);
+        }
         if workers <= 1 {
             self.fill_columns(&run, &w, 0, out.as_mut());
             return;
@@ -269,11 +295,14 @@ impl DiagPart {
         let cost: Vec<usize> = (0..m)
             .map(|j| {
                 self.column_entries(&run, j)
+                    .filter(|&&(k, _, _)| !self.dense_k[k])
                     .map(|&(k, _, pos)| self.kptr[k + 1] - self.kptr[k] - pos)
                     .sum()
             })
             .collect();
         let nchunk = workers * 4;
+        // Without the dense columns, which `cost` leaves out.
+        let work: usize = cost.iter().sum();
         let mut bounds = vec![0usize];
         let mut acc = 0usize;
         for (j, &c) in cost.iter().enumerate() {
