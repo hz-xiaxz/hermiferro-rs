@@ -11,6 +11,7 @@ pub mod ipm;
 #[cfg(feature = "native-lapack")]
 mod native_lapack;
 mod schur_factor;
+mod schur_split;
 mod structured_kkt;
 pub mod prof;
 
