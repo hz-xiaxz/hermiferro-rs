@@ -842,28 +842,49 @@ impl SmallGram {
         }
         let x = &x;
         let missing = std::sync::atomic::AtomicBool::new(false);
-        let run = |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>| {
-            for &(k, p0, p1) in &self.panels[self.pptr[c]..self.pptr[c + 1]] {
-                let b = &self.blocks[k];
-                let t = b.side * (b.side + 1) / 2;
-                let xk = &x[self.xptr[k]..self.xptr[k + 1]];
-                let (height, width) = (b.rows.len() - p0, p1 - p0);
-                buf.resize(height * width, 0.0);
-                // C' (width x height), as in `GramBlock::assemble_lower`.
-                colmat::linalg::matmul::matmul(
-                    MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
-                    Accum::Replace,
-                    MatRef::from_row_major_slice(&xk[p0 * t..p1 * t], width, t),
-                    MatRef::from_row_major_slice(&xk[p0 * t..], height, t).transpose(),
-                    1.0,
-                    Par::Seq,
+        let m = *self.bounds.last().unwrap();
+        let run = |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
+            let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
+            let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+            // On sparse storage, add into a dense scratch of the chunk's
+            // columns (rows c0..m) and gather once, when the scratch is not
+            // much larger than the updates: a search per update into a long
+            // sparse column costs far more than the update.
+            let rows = m - c0;
+            let updates: usize = panels
+                .iter()
+                .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                .sum();
+            if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
+                scratch.clear();
+                scratch.resize((c1 - c0) * rows, 0.0);
+                let mut dense = Chunk::Dense(
+                    c0,
+                    MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
                 );
-                for jj in 0..width {
-                    let items = (jj..height).map(|ii| (b.rows[p0 + ii], buf[jj + ii * width]));
-                    if !cols.col(b.rows[p0 + jj]).add(items) {
-                        missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.add_panels(panels, x, &mut dense, buf, c0);
+                for j in c0..c1 {
+                    let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
+                    let Col::Sparse(prow, pval) = cols.col(j) else {
+                        unreachable!()
+                    };
+                    let mut pos = 0usize;
+                    for (i, &v) in col.iter().enumerate().skip(j - c0) {
+                        let r = i + c0;
+                        while pos < prow.len() && prow[pos] < r {
+                            pos += 1;
+                        }
+                        if pos < prow.len() && prow[pos] == r {
+                            pval[pos] += v;
+                        } else if v != 0.0 {
+                            missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
+                return;
+            }
+            if !self.add_panels(panels, x, &mut cols, buf, 0) {
+                missing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
         let nchunk = self.bounds.len() - 1;
@@ -871,9 +892,9 @@ impl SmallGram {
             out.chunks(&self.bounds).into_iter().enumerate().collect();
         let nworkers = workers.min(nchunk);
         if nworkers <= 1 {
-            let mut buf = Vec::new();
+            let (mut buf, mut scratch) = (Vec::new(), Vec::new());
             for (c, cols) in chunks {
-                run(c, cols, &mut buf);
+                run(c, cols, &mut buf, &mut scratch);
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -884,12 +905,12 @@ impl SmallGram {
             std::thread::scope(|scope| {
                 for _ in 0..nworkers {
                     scope.spawn(|| {
-                        let mut buf = Vec::new();
+                        let (mut buf, mut scratch) = (Vec::new(), Vec::new());
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(chunk) = chunks.get(i) else { break };
                             let (c, cols) = chunk.lock().unwrap().take().unwrap();
-                            run(c, cols, &mut buf);
+                            run(c, cols, &mut buf, &mut scratch);
                         }
                     });
                 }
@@ -899,6 +920,41 @@ impl SmallGram {
             return Err(outside_pattern());
         }
         Ok(true)
+    }
+
+    /// Adds `panels` into `cols`; with `row0 > 0`, `cols` is a dense scratch
+    /// whose row i is Schur row `row0 + i`. Returns `false` if a sparse
+    /// column lacks a row.
+    fn add_panels(
+        &self,
+        panels: &[(usize, usize, usize)],
+        x: &[f64],
+        cols: &mut Chunk<'_>,
+        buf: &mut Vec<f64>,
+        row0: usize,
+    ) -> bool {
+        let mut ok = true;
+        for &(k, p0, p1) in panels {
+            let b = &self.blocks[k];
+            let t = b.side * (b.side + 1) / 2;
+            let xk = &x[self.xptr[k]..self.xptr[k + 1]];
+            let (height, width) = (b.rows.len() - p0, p1 - p0);
+            buf.resize(height * width, 0.0);
+            // C' (width x height), as in `GramBlock::assemble_lower`.
+            colmat::linalg::matmul::matmul(
+                MatMut::from_column_major_slice_mut(&mut buf[..height * width], width, height),
+                Accum::Replace,
+                MatRef::from_row_major_slice(&xk[p0 * t..p1 * t], width, t),
+                MatRef::from_row_major_slice(&xk[p0 * t..], height, t).transpose(),
+                1.0,
+                Par::Seq,
+            );
+            for jj in 0..width {
+                let items = (jj..height).map(|ii| (b.rows[p0 + ii] - row0, buf[jj + ii * width]));
+                ok &= cols.col(b.rows[p0 + jj]).add(items);
+            }
+        }
+        ok
     }
 }
 
