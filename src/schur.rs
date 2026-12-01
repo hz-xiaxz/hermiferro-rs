@@ -1385,16 +1385,11 @@ impl SparseSchur {
         // Chunks hold increasing column ranges and each lists its entries in
         // column order, so this order does not depend on the thread count.
         let t5 = std::time::Instant::now();
-        for list in chunk_deferred {
-            for (i, j, value) in list.into_inner().unwrap() {
-                // Lower-triangle entry (j, i): column i, row j > i.
-                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
-                let pos = rows
-                    .binary_search(&j)
-                    .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
-                values[col_ptr[i] + pos] += value;
-            }
-        }
+        let lists: Vec<Vec<(usize, usize, f64)>> = chunk_deferred
+            .into_iter()
+            .map(|list| list.into_inner().unwrap())
+            .collect();
+        apply_deferred(&lists, col_ptr, row_idx, values, workers)?;
         let tt = phase.into_inner().unwrap();
         let mut ph = [0.0; 7];
         ph[..6].copy_from_slice(&tt);
@@ -1760,6 +1755,77 @@ fn target_values(block: &Block, p: usize, m: impl Fn(usize, usize) -> f64, vals:
             })
             .fold(0.0, |acc, x| acc + x)
     }));
+}
+
+/// Adds deferred lower-triangle entries `(i, j, value)` (column `i`, row
+/// `j > i`) into the CSC values. Workers own contiguous ranges of target
+/// columns and each scans every list in order, so every entry receives its
+/// terms in the serial order and the result does not depend on `workers`.
+fn apply_deferred(
+    lists: &[Vec<(usize, usize, f64)>],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &mut [f64],
+    workers: usize,
+) -> Result<()> {
+    let m = col_ptr.len() - 1;
+    let total: usize = lists.iter().map(Vec::len).sum();
+    let apply = |c0: usize, c1: usize, vals: &mut [f64]| -> Result<()> {
+        let base = col_ptr[c0];
+        for list in lists {
+            for &(i, j, value) in list {
+                if i < c0 || i >= c1 {
+                    continue;
+                }
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                let pos = rows
+                    .binary_search(&j)
+                    .map_err(|_| Error::new("sparse Schur entry outside symbolic pattern"))?;
+                vals[col_ptr[i] + pos - base] += value;
+            }
+        }
+        Ok(())
+    };
+    if workers <= 1 || total < 1 << 16 {
+        return apply(0, m, values);
+    }
+    // Column ranges with about equal numbers of deferred entries.
+    let mut count = vec![0usize; m];
+    for list in lists {
+        for &(i, _, _) in list {
+            count[i] += 1;
+        }
+    }
+    let mut bounds = vec![0usize];
+    let mut acc = 0usize;
+    for (i, &c) in count.iter().enumerate() {
+        acc += c;
+        if bounds.len() < workers && acc * workers >= total * bounds.len() {
+            bounds.push(i + 1);
+        }
+    }
+    if bounds.last() != Some(&m) {
+        bounds.push(m);
+    }
+    let mut parts = Vec::with_capacity(bounds.len() - 1);
+    let mut rest: &mut [f64] = values;
+    for w in bounds.windows(2) {
+        let (left, right) = std::mem::take(&mut rest).split_at_mut(col_ptr[w[1]] - col_ptr[w[0]]);
+        parts.push((w[0], w[1], left));
+        rest = right;
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .into_iter()
+            .map(|(c0, c1, vals)| {
+                let apply = &apply;
+                scope.spawn(move || apply(c0, c1, vals))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .try_for_each(|h| h.join().expect("deferred Schur worker panicked"))
+    })
 }
 
 /// Pair contraction (F3) of general row `p` (Schur column `j`) against its
@@ -2776,5 +2842,56 @@ mod lower_tests {
         let mut bad = vec![false; nb];
         bad[0] = true;
         assert!(kernel.sparse_plan(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::apply_deferred;
+
+    #[test]
+    fn deferred_entries_are_thread_independent() {
+        // Lower-triangle pattern of a 400x400 matrix with every other row.
+        let m = 400usize;
+        let mut col_ptr = vec![0usize];
+        let mut row_idx = Vec::new();
+        for j in 0..m {
+            row_idx.extend((j..m).filter(|&i| i == j || (i + j) % 2 == 1));
+            col_ptr.push(row_idx.len());
+        }
+        let mut state = 7u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        // 24 chunk lists, 100k entries in all, repeated targets included.
+        let lists: Vec<Vec<(usize, usize, f64)>> = (0..24)
+            .map(|_| {
+                (0..100_000 / 24)
+                    .map(|_| {
+                        let i = next() % (m - 1);
+                        let rows = &row_idx[col_ptr[i] + 1..col_ptr[i + 1]];
+                        let j = rows[next() % rows.len()];
+                        (i, j, (next() % 1000) as f64 / 7.0 - 70.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut serial = vec![0.5; row_idx.len()];
+        apply_deferred(&lists, &col_ptr, &row_idx, &mut serial, 1).unwrap();
+        for workers in [2, 5, 16] {
+            let mut threaded = vec![0.5; row_idx.len()];
+            apply_deferred(&lists, &col_ptr, &row_idx, &mut threaded, workers).unwrap();
+            assert!(
+                serial.iter().zip(&threaded).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "workers={workers}"
+            );
+        }
+        // An entry outside the pattern is an error at any worker count.
+        let bad = vec![vec![(0usize, 2usize, 1.0)]; 1];
+        for workers in [1, 4] {
+            let mut v = vec![0.0; row_idx.len()];
+            assert!(apply_deferred(&bad, &col_ptr, &row_idx, &mut v, workers).is_err());
+        }
     }
 }
