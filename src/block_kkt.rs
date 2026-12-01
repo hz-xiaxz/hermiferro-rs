@@ -22,9 +22,11 @@ struct Layout {
     d: Vec<f64>,
     // F = E D^-1, in column-major COO order.
     f: SparseCoo,
-    // The same F in compressed row and column form for the threaded products.
+    // The same F in compressed row and column form for the threaded products,
+    // and the worker pool they run on (built on the first threaded product).
     f_csr: Compressed,
     f_csc: Compressed,
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
     // Some cone coordinate appears in more than one equality row.
     overlapping: bool,
 }
@@ -109,6 +111,7 @@ impl Layout {
             f,
             f_csr,
             f_csc,
+            pool: std::sync::OnceLock::new(),
             overlapping,
         })
     }
@@ -118,13 +121,24 @@ impl Layout {
     fn f_mul(&self, x: &[f64], out: &mut [f64], threads: usize) {
         let __t = std::time::Instant::now();
         let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        self.f_csr.mul(x, out, threads);
+        self.f_csr.mul(x, out, self.pool(threads));
     }
     /// `out = F' y`, in the same per-column order as the serial COO loop.
     fn ft_mul(&self, y: &[f64], out: &mut [f64], threads: usize) {
         let __t = std::time::Instant::now();
         let __g = crate::prof::Guard(crate::prof::FMUL, __t);
-        self.f_csc.mul(y, out, threads);
+        self.f_csc.mul(y, out, self.pool(threads));
+    }
+    /// The persistent pool for `threads` workers, if more than one and it
+    /// could be built; the products run serially otherwise.
+    fn pool(&self, threads: usize) -> Option<&rayon::ThreadPool> {
+        self.pool
+            .get_or_init(|| {
+                (threads > 1)
+                    .then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok())
+                    .flatten()
+            })
+            .as_ref()
     }
 }
 
@@ -193,16 +207,23 @@ impl Compressed {
         }
     }
 
-    fn mul(&self, x: &[f64], out: &mut [f64], threads: usize) {
+    fn mul(&self, x: &[f64], out: &mut [f64], pool: Option<&rayon::ThreadPool>) {
         let len = out.len();
         let terms = self.index.len();
-        let workers = threads.min(terms / Self::MIN_TERMS_PER_THREAD).max(1);
+        let Some(pool) = pool else {
+            self.mul_range(0, x, out);
+            return;
+        };
+        let workers = pool
+            .current_num_threads()
+            .min(terms / Self::MIN_TERMS_PER_THREAD)
+            .max(1);
         if workers <= 1 || len < 2 * workers {
             self.mul_range(0, x, out);
             return;
         }
         // Contiguous output ranges with about equal numbers of terms.
-        std::thread::scope(|scope| {
+        pool.scope(|scope| {
             let mut rest = out;
             let mut first = 0usize;
             for w in 1..=workers {
@@ -219,11 +240,7 @@ impl Compressed {
                 if chunk.is_empty() {
                     continue;
                 }
-                if w == workers {
-                    self.mul_range(start, x, chunk);
-                } else {
-                    scope.spawn(move || self.mul_range(start, x, chunk));
-                }
+                scope.spawn(move |_| self.mul_range(start, x, chunk));
             }
         });
     }

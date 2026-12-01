@@ -42,3 +42,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 colmat = { version = "0.34.0", default-features = false, features = ["std", "linalg", "sparse-linalg", "threadteam"] }
 num-complex = "0.4"
+rayon = "1.12"
