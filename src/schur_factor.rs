@@ -148,6 +148,8 @@ pub(crate) struct SparseAnalysis {
     eq: usize,
     symbolic_a: SymbolicSparseColMat<usize>,
     symbolic_llt: SymbolicCholesky<usize>,
+    /// Ordered by METIS nested dissection rather than AMD.
+    nested_dissection: bool,
 }
 
 impl SparseAnalysis {
@@ -204,6 +206,7 @@ impl SparseAnalysis {
             eq,
             symbolic_a,
             symbolic_llt,
+            nested_dissection: false,
         })
     }
 
@@ -231,6 +234,7 @@ impl SparseAnalysis {
             eq: self.eq,
             symbolic_a: self.symbolic_a.clone(),
             symbolic_llt,
+            nested_dissection: true,
         })
     }
 
@@ -307,6 +311,9 @@ pub(crate) struct SparseSchurSolver {
     threads: usize,
     /// Tree-parallel numeric factor plan for the current thread count.
     tree: Option<crate::schur_tree::TreePlan>,
+    /// METIS-ordered factor: the tree plan measured slower than colmat's
+    /// team factor on these (pw_P2_n, pj_P2 on a Xeon w9-3595X), so it is not used.
+    nested_dissection: bool,
 }
 
 impl SparseSchurSolver {
@@ -348,7 +355,7 @@ impl SparseSchurSolver {
             eq,
             symbolic_a,
             symbolic_llt,
-            ..
+            nested_dissection,
         } = analysis;
         let total_nnz = symbolic_a.row_idx().len();
         let len_val = symbolic_llt.len_val();
@@ -392,6 +399,7 @@ impl SparseSchurSolver {
             factored: false,
             threads: 1,
             tree: None,
+            nested_dissection,
         })
     }
 
@@ -460,7 +468,7 @@ impl SparseSchurSolver {
     ) -> Result<std::result::Result<Vec<usize>, usize>> {
         self.factored = false;
         finite(&self.values, "sparse Schur matrix")?;
-        if threads > 1 && tree_enabled() {
+        if threads > 1 && tree_enabled() && !self.nested_dissection {
             if self.tree.as_ref().is_none_or(|t| t.threads != threads) {
                 self.tree =
                     crate::schur_tree::TreePlan::new(&self.symbolic_a, &self.symbolic_llt, threads);
