@@ -440,10 +440,12 @@ pub(crate) fn tree_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("HF_TREE").is_none_or(|v| v != "0"))
 }
 
-/// `HF_TREE_SOLVE=0` keeps colmat's serial solve with the tree factor.
+/// `HF_TREE_SOLVE=1` uses the tree-parallel solve with the tree factor. Off
+/// by default: on rusty genx it did not beat colmat's serial solve (slower
+/// with the per-call colmat team, equal without it).
 fn tree_solve_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE").is_some_and(|v| v == "1"))
 }
 
 /// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
@@ -1156,16 +1158,17 @@ mod tree_tests {
             assert!(err <= 1e-12 * scale, "threads {threads}: max diff {err}");
         }
         // Solves: the tree solve agrees with colmat's on the same factor and
-        // repeats bitwise.
+        // repeats bitwise (called directly; it is off by default).
         let n = rows.len();
         let b = Matrix::from_fn(n, 1, |i, _| ((i * 37 + 11) % 101) as f64 / 50.0 - 1.0);
         for threads in [2, 5, 16] {
             load(&mut s, &vals);
             assert!(s.factorize_checked(threads, 0.0).unwrap().is_ok());
+            let tree = s.tree.as_ref().unwrap();
             let mut x = b.clone();
-            s.solve_in_place(&mut x).unwrap();
+            tree.solve(&s.numeric, x.col_as_slice_mut(0));
             let mut again = b.clone();
-            s.solve_in_place(&mut again).unwrap();
+            tree.solve(&s.numeric, again.col_as_slice_mut(0));
             assert_eq!(x.col_as_slice(0), again.col_as_slice(0));
             let tree = s.tree.take();
             let mut reference = b.clone();
