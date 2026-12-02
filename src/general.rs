@@ -369,6 +369,19 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
                     // complementarity (s·z = gap + r_p·z − r_d·x grows with ‖z‖)
                     // until it broke down. The generic solver restarts from scratch
                     // and does not do better on these models; keep the point.
+                    // The IPM stopped short of the requested tolerance but its
+                    // point meets the reduced (almost) tolerances on the original
+                    // data. The generic solver restarts from scratch, needs one
+                    // QDLDL factor per iteration (about 40 s on a 10k-row model),
+                    // and has not done better on these models; keep the point.
+                    Ok(mut out) if almost_on_original(&out, &cfg) => {
+                        out.diagnostics.push(format!(
+                            "Skipped generic QDLDL fallback: the block-Schur point ({}) meets the reduced tolerances on the original data",
+                            out.status
+                        ));
+                        out.status = "almost_solved".into();
+                        return Ok(out);
+                    }
                     Ok(mut out) if only_complementarity_failed(&out) => {
                         out.diagnostics.push(
                             "Skipped generic QDLDL fallback: the block-Schur point meets the affine, gap and cone checks and fails only complementarity".into(),
@@ -418,6 +431,23 @@ fn real_schur_broke_down(out: &GeneralSolution) -> bool {
         out.status.as_str(),
         "numerical_error" | "insufficient_progress" | "unsolved"
     )
+}
+
+/// A broken-down point whose original-data errors all meet the IPM's reduced
+/// ("almost") tolerances: feasibility within `reduced_tol_feas`, gap within
+/// `reduced_tol_gap_rel`, complementarity within `reduced_tol_gap_rel` and no
+/// cone violation beyond `reduced_tol_feas`.
+fn almost_on_original(out: &GeneralSolution, cfg: &IpmSettings) -> bool {
+    out.solution_kind == "point"
+        && original_point_errors(out).is_some_and(|[p, d, g, c, pc, dc]| {
+            [p, d, g, c, pc, dc].iter().all(|v| v.is_finite())
+                && p <= cfg.reduced_tol_feas
+                && d <= cfg.reduced_tol_feas
+                && g <= cfg.reduced_tol_gap_rel
+                && c <= cfg.reduced_tol_gap_rel
+                && pc <= cfg.reduced_tol_feas
+                && dc <= cfg.reduced_tol_feas
+        })
 }
 
 /// A broken-down point that passes every original-data check except
