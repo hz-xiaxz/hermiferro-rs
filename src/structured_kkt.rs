@@ -20,8 +20,13 @@ pub(crate) trait SchurBackend: Send + Sync {
     /// Computes `out = F' y`.
     fn ft_mul(&self, y: &[f64], out: &mut [f64]);
 
-    /// Optional exact recovery of singleton-pinned primal coordinates from `E x = t`.
+    /// Recover primal coordinates from `E x = t`.
     fn recover_singletons(&self, _t: &[f64], _out_x: &mut [f64]) {}
+
+    /// If available, solve for y and H v directly in square-root coordinates.
+    fn solve_square_root(&mut self, _t: &[f64], _u: &[f64], _work: &mut Work) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Whether the IPM should use affine slack recovery with this KKT backend.
     fn use_affine_slack_recovery(&self) -> bool;
@@ -107,17 +112,24 @@ impl<B: SchurBackend> StructuredKkt<B> {
         for (i, &ri) in r.iter().enumerate() {
             work.q[i] = ri / d[i];
         }
-        backend.apply_scaling(&work.q, &mut work.h)?;
-        backend.f_mul(&work.h, &mut work.eq);
-        for (i, &ti) in t.iter().enumerate() {
-            work.rhs_y[(i, 0)] = work.eq[i] - ti;
-        }
-        backend.f_mul(u, &mut work.eq);
-        for i in 0..eq {
-            work.rhs_y[(i, 0)] -= work.eq[i];
-        }
-        if eq > 0 {
-            backend.solve_schur_in_place(&mut work.rhs_y)?;
+        let square_root = backend.solve_square_root(t, u, work)?;
+        if !square_root {
+            if work.q.iter().all(|&v| v == 0.0) {
+                work.h.fill(0.0);
+            } else {
+                backend.apply_scaling(&work.q, &mut work.h)?;
+            }
+            backend.f_mul(&work.h, &mut work.eq);
+            for (i, &ti) in t.iter().enumerate() {
+                work.rhs_y[(i, 0)] = work.eq[i] - ti;
+            }
+            backend.f_mul(u, &mut work.eq);
+            for i in 0..eq {
+                work.rhs_y[(i, 0)] -= work.eq[i];
+            }
+            if eq > 0 {
+                backend.solve_schur_in_place(&mut work.rhs_y)?;
+            }
         }
         for i in 0..eq {
             out[n + i] = work.rhs_y[(i, 0)];
@@ -126,7 +138,9 @@ impl<B: SchurBackend> StructuredKkt<B> {
         for i in 0..n {
             out[n + eq + i] = work.ft[i] - work.q[i];
         }
-        backend.apply_scaling(&out[n + eq..], &mut work.h)?;
+        if !square_root {
+            backend.apply_scaling(&out[n + eq..], &mut work.h)?;
+        }
         let d = backend.diagonal();
         for i in 0..n {
             out[i] = -(work.h[i] + u[i]) / d[i];

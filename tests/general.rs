@@ -589,6 +589,23 @@ fn assert_checked_point(p: &CanonicalProblem, result: &GeneralSolution) {
 }
 
 #[test]
+fn real_schur_resolves_a_rank_one_optimum_at_tight_tolerance() {
+    // Minimize <vv',X> with tr(X)=1 for v=(1,2). The unique solution
+    // is the projector onto (2,-1) and has objective zero.
+    let p = gram_two(&[([1.0, 0.0, 1.0], 1.0)], [1.0, 4.0, 4.0]);
+    let settings = GeneralSettings {
+        tolerance: 1e-10,
+        ..block_settings()
+    };
+    let result = solve(&p, &settings).unwrap();
+    assert_checked_point(&p, &result);
+    assert!(result.primal_objective.unwrap().abs() <= 1e-10);
+    for (&x, want) in result.x.iter().zip([0.8, -0.4, 0.2]) {
+        assert!((x - want).abs() < 2e-6);
+    }
+}
+
+#[test]
 fn block_schur_trace_and_boundary_optima() {
     for (p, objective) in [
         (gram_two(&[([1., 0., 1.], 1.)], [1., 0., 1.]), 1.),

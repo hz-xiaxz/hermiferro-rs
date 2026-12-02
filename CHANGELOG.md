@@ -8,6 +8,12 @@
 
 - Sparse block-Schur storage with dense-column splitting: the 1x1 coordinates touching the most equality rows are split off as `M = M_s + U U'`; `M_s` is assembled column-parallel into CSC, Jacobi-scaled and factored by colmat's supernodal LLT under AMD, and `U` (plus pivots pinned on breakdown) is added back by a Woodbury correction. A per-refresh cost model (assembly, factor, low-rank setup, solves) chooses dense or sparse storage and the number of split columns. Overrides: `HF_SCHUR=auto|dense|sparse`, `HF_DENSE_COLS`, `HF_PIN_EPS`, `HF_SPARSE_KERNEL=dense`; `HF_SCHUR_LOG=1` prints the choice and per-refresh timings.
 
+## 0.1.3
+
+- Stabilize late-iteration `RealSchur` convergence (fixing `ubuntu-latest x86_64` `NUMERICAL_ERROR` on order-3 I3322) by evaluating ill-conditioned `BlockKktBackend` congruences via the unsquared NT factor `R (R^T X R) R^T`, adding regularized dense Schur Cholesky retries (`SpdFactor::factor_schur`), and adding an exact square-root QR KKT fallback (`SchurQr`) when normal-equations Cholesky loses conditioning.
+- Add zero-allocation Cholesky feasibility short-circuit (`StepCholesky`) in `HermitianPsdCone::step_length` and `RealPsdCone::step_length`, upper-triangular `hermitian_product` congruences, rotation-invariant Frobenius NT condition switching (`nt_scaling_ill_conditioned`), and a zero-RHS short-circuit in `StructuredKkt::solve_once`.
+- Speed up Hermitian sparse and active-Hessian Schur assembly with a flattened, phase-split `SparsePlan` (hoisting L1-resident `G[:, k]`/`G[:, l]` columns, pre-scaling `sqrt(2)` factors, branchless inner loops, and a `real-G` fast path), hoisted `ActiveHessian` assembly, parallel dense column assembly alongside `MatrixSpace` blocks, and a contention-safe `with_psd_par` threshold (`side >= 256`).
+
 ## 0.1.2
 
 - Fix premature `validation_failed` termination on `KktBackend::RealSchur` (reproduced on order-3 I3322) by enabling original-data candidate checking (`check_points = true`) on `RealSchur` just like `HermitianSchur` and retaining the lowest-error rejected candidate if an iteration or progress limit is reached.

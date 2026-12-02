@@ -35,7 +35,7 @@ pub(crate) fn with_par<R>(threads: usize, large: bool, f: impl FnOnce(Par<'_>) -
 /// eigensolves. Reserve wider teams deterministically as block side grows.
 #[inline]
 pub(crate) fn with_psd_par<R>(threads: usize, side: usize, f: impl FnOnce(Par<'_>) -> R) -> R {
-    if threads <= 1 || side < 128 {
+    if threads <= 1 || side < 256 {
         return f(Par::Seq);
     }
     let width = threads.min(side.div_ceil(96).max(2));

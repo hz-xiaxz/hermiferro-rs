@@ -12,7 +12,36 @@ pub(crate) use real_psd::triangular_number;
 pub use soc::SecondOrderCone;
 pub(crate) use soc::soc_violation;
 
+use colmat::dyn_stack::{MemBuffer, MemStack};
+use colmat::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
+use colmat::traits::ComplexField;
 use std::ops::Range;
+
+/// The cap test overwrites one cone-owned matrix and reuses this LLT workspace.
+struct StepCholesky(MemBuffer);
+impl StepCholesky {
+    fn new<T: ComplexField>(side: usize) -> Self {
+        Self(MemBuffer::new(cholesky_in_place_scratch::<T>(
+            side,
+            colmat::Par::Seq.shape(),
+            Default::default(),
+        )))
+    }
+
+    fn positive<T: ComplexField<Real = f64>>(&mut self, side: usize, a: &mut [T]) -> bool {
+        cholesky_in_place(
+            colmat::MatMut::from_column_major_slice_mut(a, side, side),
+            Default::default(),
+            colmat::Par::Seq,
+            MemStack::new(&mut self.0),
+            Default::default(),
+        )
+        .is_ok()
+            && a.chunks_exact(side).enumerate().all(|(j, col)| {
+                T::real_part_impl(&col[j]) > 0.0 && col[j..].iter().all(T::is_finite_impl)
+            })
+    }
+}
 
 /// Specification of one primitive cone in a canonical SDP problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

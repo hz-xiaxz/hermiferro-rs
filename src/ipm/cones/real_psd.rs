@@ -1,7 +1,7 @@
 //! Real symmetric positive semidefinite cone in upper-column `svec` coordinates,
 //! backed directly by `colmat 0.34.0`.
 use colmat::linalg::matmul::matmul;
-use colmat::{Accum, MatMut, MatRef, Par, Side};
+use colmat::{Accum, MatMut, MatRef, Side};
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 #[inline]
@@ -79,6 +79,7 @@ impl CachedRealStep {
 }
 
 struct RealPsdData {
+    cap_llt: super::StepCholesky,
     lambda: Vec<f64>,
     lambda_inv_sqrt: Vec<f64>,
     r: Vec<f64>,
@@ -122,6 +123,7 @@ impl RealPsdCone {
             n,
             numel,
             data: Box::new(RealPsdData {
+                cap_llt: super::StepCholesky::new::<f64>(n),
                 lambda: vec![0.0; n],
                 lambda_inv_sqrt: vec![0.0; n],
                 r,
@@ -334,29 +336,20 @@ impl RealPsdCone {
                     *v *= scale;
                 }
             }
-            // G = R * R^T (symmetrized)
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.r, n, n),
-                MatRef::from_column_major_slice(&d.r, n, n).transpose(),
-                1.0,
-                par.reborrow(),
+            let r = MatRef::from_column_major_slice(&d.r, n, n);
+            crate::linalg::hermitian_product(
+                MatMut::from_column_major_slice_mut(&mut d.g, n, n),
+                r,
+                r.transpose(),
+                par,
             );
             if d.r
                 .iter()
                 .chain(&d.r_inv)
-                .chain(&d.w1)
+                .chain(&d.g)
                 .any(|v| !v.is_finite())
             {
                 return false;
-            }
-            for j in 0..n {
-                for i in 0..=j {
-                    let sym = 0.5 * (d.w1[i + j * n] + d.w1[j + i * n]);
-                    d.g[i + j * n] = sym;
-                    d.g[j + i * n] = sym;
-                }
             }
             if !d.implicit {
                 pack_skron_triu(n, &d.g, &mut d.hs_packed);
@@ -373,6 +366,12 @@ impl RealPsdCone {
         packed.copy_from_slice(&self.data.hs_packed);
     }
 
+    pub(crate) fn scaling_is_ill_conditioned(&self) -> bool {
+        let r_sq: f64 = self.data.r.iter().map(|&v| v * v).sum();
+        let rinv_sq: f64 = self.data.r_inv.iter().map(|&v| v * v).sum();
+        crate::linalg::nt_scaling_ill_conditioned(self.n, r_sq, rinv_sq)
+    }
+
     pub fn mul_hs(&mut self, y: &mut [f64], x: &[f64]) {
         let n = self.n;
         if n == 0 {
@@ -383,52 +382,20 @@ impl RealPsdCone {
             y[0] = (g * g) * x[0];
             return;
         }
+        let use_factor = self.scaling_is_ill_conditioned();
         let d = &mut *self.data;
         svec_to_mat(n, &mut d.w1, x);
-        // Evaluate H(X) = R (R^T X R) R^T using the half-log-condition factor R.
-        crate::parallel::with_psd_par(self.threads, n, |mut par| {
-            let r = MatRef::from_column_major_slice(&d.r, n, n);
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
-                Accum::Replace,
-                r.transpose(),
-                MatRef::from_column_major_slice(&d.w1, n, n),
-                1.0,
-                par.reborrow(),
-            );
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.w2, n, n),
-                r,
-                1.0,
-                par.reborrow(),
-            );
-            for j in 0..n {
-                for i in 0..j {
-                    let sym = 0.5 * (d.w3[i + j * n] + d.w3[j + i * n]);
-                    d.w3[i + j * n] = sym;
-                    d.w3[j + i * n] = sym;
-                }
-            }
-            matmul(
-                MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
-                Accum::Replace,
-                r,
-                MatRef::from_column_major_slice(&d.w3, n, n),
-                1.0,
-                par.reborrow(),
-            );
-            matmul(
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            crate::linalg::nt_congruence(
+                MatRef::from_column_major_slice(&d.g, n, n),
+                use_factor.then(|| MatRef::from_column_major_slice(&d.r, n, n)),
                 MatMut::from_column_major_slice_mut(&mut d.w1, n, n),
-                Accum::Replace,
-                MatRef::from_column_major_slice(&d.w2, n, n),
-                r.transpose(),
-                1.0,
-                par.reborrow(),
+                MatMut::from_column_major_slice_mut(&mut d.w2, n, n),
+                MatMut::from_column_major_slice_mut(&mut d.w3, n, n),
+                par,
             );
-            mat_to_svec(n, y, &d.w1);
-        })
+        });
+        mat_to_svec(n, y, &d.w3);
     }
 
     /// Exact nonnegative quadratic form `<z, H z> = ||R^T Z R||_F^2`.
@@ -710,6 +677,7 @@ impl RealPsdCone {
             &d.lambda_inv_sqrt,
             cap,
             check_cap,
+            &mut d.cap_llt,
             &mut d.w1,
             &mut d.w2,
         );
@@ -732,6 +700,7 @@ impl RealPsdCone {
             &d.lambda_inv_sqrt,
             cap,
             check_cap,
+            &mut d.cap_llt,
             &mut d.w1,
             &mut d.w2,
         );
@@ -814,13 +783,11 @@ fn congruence(
                 1.0,
                 par.reborrow(),
             );
-            matmul(
+            crate::linalg::hermitian_product(
                 MatMut::from_column_major_slice_mut(w3, n, n),
-                Accum::Replace,
                 r_ref,
                 MatRef::from_column_major_slice(w2, n, n),
-                1.0,
-                par.reborrow(),
+                par,
             );
         } else {
             // R^T * X * R
@@ -832,13 +799,11 @@ fn congruence(
                 1.0,
                 par.reborrow(),
             );
-            matmul(
+            crate::linalg::hermitian_product(
                 MatMut::from_column_major_slice_mut(w3, n, n),
-                Accum::Replace,
                 MatRef::from_column_major_slice(w2, n, n),
                 r_ref,
-                1.0,
-                par.reborrow(),
+                par,
             );
         }
         mat_to_svec(n, y, w3);
@@ -853,6 +818,7 @@ fn psd_step_component(
     lambda_inv_sqrt: &[f64],
     cap: f64,
     check_cap: bool,
+    cap_llt: &mut super::StepCholesky,
     delta: &mut [f64],
     scratch: &mut [f64],
 ) -> f64 {
@@ -862,7 +828,7 @@ fn psd_step_component(
             delta[i + j * n] *= li * rj;
         }
     }
-    if check_cap && step_cap_feasible(n, delta, cap, scratch) {
+    if check_cap && step_cap_feasible(n, delta, cap, scratch, cap_llt) {
         return cap;
     }
     let Ok(eigs) = crate::parallel::with_psd_par(threads, n, |par| {
@@ -884,7 +850,13 @@ fn psd_step_component(
     }
 }
 
-fn step_cap_feasible(n: usize, delta: &[f64], cap: f64, scratch: &mut [f64]) -> bool {
+fn step_cap_feasible(
+    n: usize,
+    delta: &[f64],
+    cap: f64,
+    scratch: &mut [f64],
+    cap_llt: &mut super::StepCholesky,
+) -> bool {
     if !cap.is_finite() || cap <= 0.0 || !cap.is_normal() {
         return false;
     }
@@ -927,21 +899,7 @@ fn step_cap_feasible(n: usize, delta: &[f64], cap: f64, scratch: &mut [f64]) -> 
             scratch[j + i * n] = val;
         }
     }
-    let Ok(llt) = MatRef::from_column_major_slice(scratch, n, n).llt(Side::Lower, Par::Seq) else {
-        return false;
-    };
-    let l = llt.L();
-    for j in 0..n {
-        if !l[(j, j)].is_finite() || l[(j, j)] <= 0.0 {
-            return false;
-        }
-        for i in j + 1..n {
-            if !l[(i, j)].is_finite() {
-                return false;
-            }
-        }
-    }
-    true
+    cap_llt.positive(n, scratch)
 }
 
 /// Pack upper triangle of `G ⊗_s G` in column-major packed triangular order.

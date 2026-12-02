@@ -72,15 +72,6 @@ enum Op {
     Adjoint,
 }
 
-impl Op {
-    fn adjoint(self) -> Self {
-        match self {
-            Self::Normal => Self::Adjoint,
-            Self::Adjoint => Self::Normal,
-        }
-    }
-}
-
 fn matmul_into(
     par: Par<'_>,
     n: usize,
@@ -115,7 +106,13 @@ fn congruence_into(
 ) {
     crate::parallel::with_psd_par(threads, n, |mut par| {
         matmul_into(par.reborrow(), n, a, op, x, Op::Normal, scratch);
-        matmul_into(par.reborrow(), n, scratch, Op::Normal, a, op.adjoint(), out);
+        let left = MatRef::from_column_major_slice(scratch, n, n);
+        let a = MatRef::from_column_major_slice(a, n, n);
+        let out = MatMut::from_column_major_slice_mut(out, n, n);
+        match op {
+            Op::Normal => crate::linalg::hermitian_product(out, left, a.adjoint(), par),
+            Op::Adjoint => crate::linalg::hermitian_product(out, left, a, par),
+        }
     })
 }
 
@@ -178,10 +175,10 @@ impl StepCongruence {
 enum Scaling {
     R,
     Inverse,
-    G,
 }
 
 struct HermitianConeData {
+    cap_llt: super::StepCholesky,
     coordinates: Vec<Coordinate>,
     lambda: Vec<f64>,
     lambda_inv_sqrt: Vec<f64>,
@@ -231,6 +228,7 @@ impl HermitianPsdCone {
             threads: 1,
             n,
             data: Box::new(HermitianConeData {
+                cap_llt: super::StepCholesky::new::<Complex64>(n),
                 coordinates,
                 lambda: vec![0.0; n],
                 lambda_inv_sqrt: vec![0.0; n],
@@ -416,14 +414,12 @@ impl HermitianPsdCone {
                     *value *= scale;
                 }
             }
-            matmul_into(
-                par.reborrow(),
-                n,
-                &f.tmp1,
-                Op::Normal,
-                &f.tmp1,
-                Op::Adjoint,
-                &mut f.x,
+            let r = MatRef::from_column_major_slice(&f.tmp1, n, n);
+            crate::linalg::hermitian_product(
+                MatMut::from_column_major_slice_mut(&mut f.x, n, n),
+                r,
+                r.adjoint(),
+                par,
             );
             if [f.tmp1.as_slice(), f.tmp2.as_slice(), f.x.as_slice()]
                 .into_iter()
@@ -434,11 +430,7 @@ impl HermitianPsdCone {
             }
             f.r.copy_from_slice(&f.tmp1);
             f.r_inv.copy_from_slice(&f.tmp2);
-            for j in 0..n {
-                for i in 0..n {
-                    f.g[idx(n, i, j)] = symmetrized(n, &f.x, i, j);
-                }
-            }
+            f.g.copy_from_slice(&f.x);
             Some(())
         })
     }
@@ -472,8 +464,40 @@ impl HermitianPsdCone {
         }
     }
 
+    pub(crate) fn scaling_is_ill_conditioned(&self) -> bool {
+        let r_sq: f64 = self.data.r.iter().map(|v| v.norm_sqr()).sum();
+        let rinv_sq: f64 = self.data.r_inv.iter().map(|v| v.norm_sqr()).sum();
+        crate::linalg::nt_scaling_ill_conditioned(self.n, r_sq, rinv_sq)
+    }
+
     pub(crate) fn mul_hs(&mut self, y: &mut [f64], x: &[f64]) {
-        self.apply_congruence(Scaling::G, Op::Normal, y, x);
+        let n = self.n;
+        if n == 0 {
+            return;
+        }
+        let use_factor = self.scaling_is_ill_conditioned();
+        let f = &mut *self.data;
+        if n == 1 {
+            y[0] = (f.g[0].re * f.g[0].re) * x[0];
+            return;
+        }
+        unpack(n, &f.coordinates, x, &mut f.x);
+        crate::parallel::with_psd_par(self.threads, n, |par| {
+            crate::linalg::nt_congruence(
+                MatRef::from_column_major_slice(&f.g, n, n),
+                use_factor.then(|| MatRef::from_column_major_slice(&f.r, n, n)),
+                MatMut::from_column_major_slice_mut(&mut f.x, n, n),
+                MatMut::from_column_major_slice_mut(&mut f.tmp1, n, n),
+                MatMut::from_column_major_slice_mut(&mut f.tmp2, n, n),
+                par,
+            );
+        });
+        for (dest, val) in y
+            .iter_mut()
+            .zip(packed_congruence(n, &f.coordinates, &f.tmp2))
+        {
+            *dest = val;
+        }
     }
 
     /// Exact nonnegative quadratic form `<z, H z> = ||R^H Z R||_F^2`.
@@ -695,7 +719,6 @@ impl HermitianPsdCone {
             let m = match scaling {
                 Scaling::R => f.r[0].re,
                 Scaling::Inverse => f.r_inv[0].re,
-                Scaling::G => f.g[0].re,
             };
             y[0] = (m * m) * x[0];
             return;
@@ -714,7 +737,6 @@ impl HermitianPsdCone {
         let matrix = match scaling {
             Scaling::R => &f.r,
             Scaling::Inverse => &f.r_inv,
-            Scaling::G => &f.g,
         };
         unpack(n, &f.coordinates, x, &mut f.x);
         congruence_into(self.threads, n, matrix, op, &f.x, &mut f.tmp1, &mut f.tmp2);
@@ -763,6 +785,9 @@ impl HermitianPsdCone {
                 *value = (*value * left) * right;
             }
         }
+        if step_cap_feasible(n, &f.tmp2, cap, &mut f.x, &mut f.cap_llt) {
+            return cap;
+        }
         #[cfg(not(feature = "native-lapack"))]
         let spectrum = eigenvalues::<false>(self.threads, n, &f.tmp2);
         #[cfg(feature = "native-lapack")]
@@ -800,6 +825,42 @@ impl HermitianPsdCone {
             *value = coordinate.pack(symmetrized(n, &f.tmp1, i, j));
         }
     }
+}
+
+fn step_cap_feasible(
+    n: usize,
+    delta: &[Complex64],
+    cap: f64,
+    scratch: &mut [Complex64],
+    cap_llt: &mut super::StepCholesky,
+) -> bool {
+    if !cap.is_finite() || cap <= 0.0 {
+        return false;
+    }
+    let mut largest = 0.0_f64;
+    for j in 0..n {
+        for i in j..n {
+            let value = delta[i + j * n] * cap;
+            let magnitude = value.re.abs() + value.im.abs();
+            if !magnitude.is_finite() {
+                return false;
+            }
+            largest = largest.max(magnitude);
+            scratch[i + j * n] = value;
+        }
+    }
+    // A successful factorization must clear the roundoff margin even when
+    // I + cap * delta is almost singular. The lower triangle defines delta.
+    let nf = n as f64;
+    let margin = (64.0 * nf * nf * f64::EPSILON) * (1.0 + nf * largest);
+    if !margin.is_finite() {
+        return false;
+    }
+    for j in 0..n {
+        let d = &mut scratch[j * (n + 1)];
+        *d = Complex64::new((1.0 + d.re) - margin, 0.0);
+    }
+    cap_llt.positive(n, scratch)
 }
 
 #[cfg(not(feature = "native-lapack"))]
@@ -877,5 +938,29 @@ impl HermitianEigenChecker {
         let values = owned_values.as_slice();
         crate::finite(values, "Hermitian eigenvalues")?;
         Ok(values.iter().copied().fold(f64::INFINITY, f64::min))
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn complex_cap_must_clear_the_psd_boundary() {
+        // Eigenvalues of [[0, 2i], [-2i, 0]] are +2 and -2.
+        let delta = [
+            Complex64::ZERO,
+            Complex64::new(0.0, -2.0),
+            Complex64::new(0.0, 2.0),
+            Complex64::ZERO,
+        ];
+        let mut matrix = delta;
+        let mut chol = super::super::StepCholesky::new::<Complex64>(2);
+        for (cap, expected) in [(0.49, true), (0.5, false), (0.51, false), (f64::NAN, false)] {
+            assert_eq!(
+                step_cap_feasible(2, &delta, cap, &mut matrix, &mut chol),
+                expected
+            );
+        }
     }
 }

@@ -13,10 +13,7 @@ use crate::structured_kkt::{SchurBackend, StructuredKkt};
 use crate::{Error, Result, finite};
 use colmat::{
     Accum, MatMut, MatRef, Par,
-    linalg::matmul::{
-        matmul,
-        triangular::{BlockStructure, matmul as triangular_matmul},
-    },
+    linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul},
 };
 use num_complex::Complex64;
 use std::{
@@ -673,9 +670,125 @@ impl MatrixSpacePlan {
     }
 }
 
+/// Compact 16-byte target entry for branchless sparse Schur accumulation.
+#[derive(Clone, Copy)]
+struct SparseTarget {
+    coef: f64,
+    row: u32,
+    i: u16,
+    j: u16,
+}
+
+/// Pre-scaled source entry `(kind, k, l, b_scaled)` where `kind`: 0 = Diagonal,
+/// 1 = Real, 2 = Imaginary; `b_scaled` absorbs `FRAC_1_SQRT_2` for off-diagonals.
+#[derive(Clone, Copy)]
+struct SparseSource {
+    coef: f64,
+    k: u16,
+    l: u16,
+    kind: u8,
+}
+
+/// Flattened, phase-split sparse Schur plan. Keeping `source` outer hoists the
+/// two columns `G[:, k]` and `G[:, l]` into L1 cache and eliminates enum
+/// branching in the inner target loops.
+struct SparsePlan {
+    rows: Vec<usize>,
+    source_offsets: Vec<usize>,
+    sources: Vec<SparseSource>,
+    re_offsets: Vec<usize>,
+    re_entries: Vec<SparseTarget>,
+    im_offsets: Vec<usize>,
+    im_entries: Vec<SparseTarget>,
+}
+
+impl SparsePlan {
+    fn from_supports(supports: &[EqualitySupport], side: usize) -> Option<Self> {
+        if u16::try_from(side).is_err() {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(supports.len());
+        let mut source_offsets = Vec::with_capacity(supports.len() + 1);
+        let mut sources = Vec::new();
+        let mut re_offsets = Vec::with_capacity(supports.len() + 1);
+        let mut re_entries = Vec::new();
+        let mut im_offsets = Vec::with_capacity(supports.len() + 1);
+        let mut im_entries = Vec::new();
+        source_offsets.push(0);
+        re_offsets.push(0);
+        im_offsets.push(0);
+        for support in supports {
+            let row = u32::try_from(support.row).ok()?;
+            rows.push(support.row);
+            for &(coord, coef) in &support.entries {
+                match coord {
+                    Coordinate::Diagonal(i) => {
+                        let i16 = i as u16;
+                        sources.push(SparseSource {
+                            coef,
+                            k: i16,
+                            l: i16,
+                            kind: 0,
+                        });
+                        re_entries.push(SparseTarget {
+                            coef,
+                            row,
+                            i: i16,
+                            j: i16,
+                        });
+                    }
+                    Coordinate::Real(i, j) => {
+                        let (i16, j16) = (i as u16, j as u16);
+                        sources.push(SparseSource {
+                            coef: FRAC_1_SQRT_2 * coef,
+                            k: i16,
+                            l: j16,
+                            kind: 1,
+                        });
+                        re_entries.push(SparseTarget {
+                            coef: SQRT_2 * coef,
+                            row,
+                            i: i16,
+                            j: j16,
+                        });
+                    }
+                    Coordinate::Imaginary(i, j) => {
+                        let (i16, j16) = (i as u16, j as u16);
+                        sources.push(SparseSource {
+                            coef: FRAC_1_SQRT_2 * coef,
+                            k: i16,
+                            l: j16,
+                            kind: 2,
+                        });
+                        im_entries.push(SparseTarget {
+                            coef: SQRT_2 * coef,
+                            row,
+                            i: i16,
+                            j: j16,
+                        });
+                    }
+                }
+            }
+            source_offsets.push(sources.len());
+            re_offsets.push(re_entries.len());
+            im_offsets.push(im_entries.len());
+        }
+        Some(Self {
+            rows,
+            source_offsets,
+            sources,
+            re_offsets,
+            re_entries,
+            im_offsets,
+            im_entries,
+        })
+    }
+}
+
 enum SchurAssembly {
     Scalar(Vec<(usize, f64)>),
     Sparse(Vec<EqualitySupport>),
+    SparsePlan(SparsePlan),
     Singleton(PhaseRows),
     ActiveHessian(ActiveHessianPlan),
     MatrixSpace(Box<MatrixSpacePlan>),
@@ -744,6 +857,8 @@ impl PsdBlock {
                 SchurAssembly::ActiveHessian(plan)
             } else if let Some(plan) = MatrixSpacePlan::from_supports(&supports, n, pair_evals) {
                 SchurAssembly::MatrixSpace(Box::new(plan))
+            } else if let Some(plan) = SparsePlan::from_supports(&supports, n) {
+                SchurAssembly::SparsePlan(plan)
             } else {
                 SchurAssembly::Sparse(supports)
             }
@@ -762,6 +877,7 @@ impl PsdBlock {
     fn set_scaling_factor(
         &mut self,
         values: impl ExactSizeIterator<Item = Complex64>,
+        ill_conditioned: bool,
     ) -> Result<()> {
         if values.len() != self.r.len() {
             return Err(Error::new("changed PSD scaling factor dimensions"));
@@ -772,7 +888,7 @@ impl PsdBlock {
             }
             *dest = value;
         }
-        self.has_r = true;
+        self.has_r = ill_conditioned && self.side > 1;
         Ok(())
     }
 
@@ -810,32 +926,9 @@ impl PsdBlock {
         Ok(())
     }
 
-    // Evaluate <U, G V G> for unit basis matrices U and V without forming the
-    // coordinate-space operator. The upper imaginary basis is +i / sqrt(2).
-    #[inline]
-    fn scaling_entry(&self, target: Coordinate, source: Coordinate) -> f64 {
-        let n = self.side;
-        let (i, j) = target.indices();
-        let (k, l) = source.indices();
-        let first = self.g[i + k * n] * self.g[l + j * n];
-        let value = match source {
-            Coordinate::Diagonal(_) => first,
-            Coordinate::Real(_, _) => {
-                let second = self.g[i + l * n] * self.g[k + j * n];
-                FRAC_1_SQRT_2 * (first + second)
-            }
-            Coordinate::Imaginary(_, _) => {
-                let second = self.g[i + l * n] * self.g[k + j * n];
-                let difference = first - second;
-                FRAC_1_SQRT_2 * Complex64::new(-difference.im, difference.re)
-            }
-        };
-        target.pack(value)
-    }
-
     // Fast component-only evaluation of <U, G V G> exploiting Hermitian symmetry
     // G[l, j] = conj(G[j, l]) for contiguous column reads and avoiding unused parts.
-    #[inline]
+    #[inline(always)]
     fn scaling_entry_fast(&self, target: Coordinate, source: Coordinate) -> f64 {
         let n = self.side;
         let (i, j) = target.indices();
@@ -888,6 +981,7 @@ impl PsdBlock {
         match &self.assembly {
             SchurAssembly::Scalar(rows) => rows.iter().map(|&(r, _)| r).collect(),
             SchurAssembly::Sparse(supports) => supports.iter().map(|s| s.row).collect(),
+            SchurAssembly::SparsePlan(plan) => plan.rows.clone(),
             SchurAssembly::Singleton(phase) => {
                 let mut rows: Vec<usize> = phase
                     .real
@@ -910,6 +1004,8 @@ impl PsdBlock {
         work: &mut SchurWork,
         target: &mut SchurTarget<'_>,
     ) {
+        let n = self.side;
+        let g = &self.g;
         let d = plan.active.len();
         work.h_buf.resize(d * d, 0.0);
         work.y_buf.resize(d, 0.0);
@@ -917,11 +1013,115 @@ impl PsdBlock {
         let y = &mut work.y_buf[..d];
         for (col_u, &v) in plan.active.iter().enumerate() {
             let base = col_u * d;
-            for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
-                let val = self.scaling_entry_fast(u, v);
-                let r = col_u + row_offset;
-                h[base + r] = val;
-                h[r * d + col_u] = val;
+            let (k, l) = v.indices();
+            let gk = &g[k * n..(k + 1) * n];
+            let gl = &g[l * n..(l + 1) * n];
+            if self.is_real_g {
+                match v {
+                    Coordinate::Diagonal(_) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Diagonal(i) => gk[i].re * gk[i].re,
+                                Coordinate::Real(i, j) => SQRT_2 * (gk[i].re * gk[j].re),
+                                Coordinate::Imaginary(_, _) => 0.0,
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                    Coordinate::Real(_, _) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Diagonal(i) => SQRT_2 * (gk[i].re * gl[i].re),
+                                Coordinate::Real(i, j) => gk[i].re * gl[j].re + gl[i].re * gk[j].re,
+                                Coordinate::Imaginary(_, _) => 0.0,
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                    Coordinate::Imaginary(_, _) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Imaginary(i, j) => {
+                                    gk[i].re * gl[j].re - gl[i].re * gk[j].re
+                                }
+                                Coordinate::Diagonal(_) | Coordinate::Real(_, _) => 0.0,
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                }
+            } else {
+                match v {
+                    Coordinate::Diagonal(_) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Diagonal(i) => {
+                                    let a = gk[i];
+                                    a.re * a.re + a.im * a.im
+                                }
+                                Coordinate::Real(i, j) => {
+                                    let (a, b) = (gk[i], gk[j]);
+                                    SQRT_2 * (a.re * b.re + a.im * b.im)
+                                }
+                                Coordinate::Imaginary(i, j) => {
+                                    let (a, b) = (gk[i], gk[j]);
+                                    SQRT_2 * (a.im * b.re - a.re * b.im)
+                                }
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                    Coordinate::Real(_, _) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Diagonal(i) => {
+                                    let (a, b) = (gk[i], gl[i]);
+                                    SQRT_2 * (a.re * b.re + a.im * b.im)
+                                }
+                                Coordinate::Real(i, j) => {
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    (a.re * b.re + a.im * b.im) + (c.re * d.re + c.im * d.im)
+                                }
+                                Coordinate::Imaginary(i, j) => {
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    (a.im * b.re - a.re * b.im) + (c.im * d.re - c.re * d.im)
+                                }
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                    Coordinate::Imaginary(_, _) => {
+                        for (row_offset, &u) in plan.active[col_u..].iter().enumerate() {
+                            let val = match u {
+                                Coordinate::Diagonal(i) => {
+                                    let (a, b) = (gk[i], gl[i]);
+                                    SQRT_2 * (a.re * b.im - a.im * b.re)
+                                }
+                                Coordinate::Real(i, j) => {
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    (c.im * d.re - c.re * d.im) - (a.im * b.re - a.re * b.im)
+                                }
+                                Coordinate::Imaginary(i, j) => {
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    (a.re * b.re + a.im * b.im) - (c.re * d.re + c.im * d.im)
+                                }
+                            };
+                            let r = col_u + row_offset;
+                            h[base + r] = val;
+                            h[r * d + col_u] = val;
+                        }
+                    }
+                }
             }
         }
         let num_rows = plan.rows.len();
@@ -1240,6 +1440,99 @@ impl PsdBlock {
         });
     }
 
+    fn add_sparse_plan(&self, plan: &SparsePlan, target: &mut SchurTarget<'_>) {
+        let n = self.side;
+        let g = &self.g;
+        for q in 0..plan.rows.len() {
+            target.with_col(plan.rows[q], |column| {
+                let re_targets = &plan.re_entries[plan.re_offsets[q]..];
+                let im_targets = &plan.im_entries[plan.im_offsets[q]..];
+                let sources = &plan.sources[plan.source_offsets[q]..plan.source_offsets[q + 1]];
+                if self.is_real_g {
+                    for src in sources {
+                        let gk = &g[src.k as usize * n..(src.k as usize + 1) * n];
+                        match src.kind {
+                            0 => {
+                                for t in re_targets {
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * (gk[t.i as usize].re * gk[t.j as usize].re);
+                                }
+                            }
+                            1 => {
+                                let gl = &g[src.l as usize * n..(src.l as usize + 1) * n];
+                                for t in re_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * (gk[i].re * gl[j].re + gl[i].re * gk[j].re);
+                                }
+                            }
+                            _ => {
+                                let gl = &g[src.l as usize * n..(src.l as usize + 1) * n];
+                                for t in im_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * (gk[i].re * gl[j].re - gl[i].re * gk[j].re);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for src in sources {
+                        let gk = &g[src.k as usize * n..(src.k as usize + 1) * n];
+                        match src.kind {
+                            0 => {
+                                for t in re_targets {
+                                    let (a, b) = (gk[t.i as usize], gk[t.j as usize]);
+                                    column[t.row as usize] +=
+                                        (src.coef * t.coef) * (a.re * b.re + a.im * b.im);
+                                }
+                                for t in im_targets {
+                                    let (a, b) = (gk[t.i as usize], gk[t.j as usize]);
+                                    column[t.row as usize] +=
+                                        (src.coef * t.coef) * (a.im * b.re - a.re * b.im);
+                                }
+                            }
+                            1 => {
+                                let gl = &g[src.l as usize * n..(src.l as usize + 1) * n];
+                                for t in re_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * ((a.re * b.re + a.im * b.im)
+                                            + (c.re * d.re + c.im * d.im));
+                                }
+                                for t in im_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * ((a.im * b.re - a.re * b.im)
+                                            + (c.im * d.re - c.re * d.im));
+                                }
+                            }
+                            _ => {
+                                let gl = &g[src.l as usize * n..(src.l as usize + 1) * n];
+                                for t in re_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * ((c.im * d.re - c.re * d.im)
+                                            - (a.im * b.re - a.re * b.im));
+                                }
+                                for t in im_targets {
+                                    let (i, j) = (t.i as usize, t.j as usize);
+                                    let (a, b, c, d) = (gk[i], gl[j], gl[i], gk[j]);
+                                    column[t.row as usize] += (src.coef * t.coef)
+                                        * ((a.re * b.re + a.im * b.im)
+                                            - (c.re * d.re + c.im * d.im));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     fn add_to_schur(&self, work: &mut SchurWork, target: &mut SchurTarget<'_>) {
         let supports = match &self.assembly {
             SchurAssembly::Scalar(rows) => {
@@ -1266,6 +1559,10 @@ impl PsdBlock {
                 self.add_matrix_space(plan, work, target);
                 return;
             }
+            SchurAssembly::SparsePlan(plan) => {
+                self.add_sparse_plan(plan, target);
+                return;
+            }
             SchurAssembly::Sparse(supports) => supports,
         };
         for (j, source) in supports.iter().enumerate() {
@@ -1274,7 +1571,7 @@ impl PsdBlock {
                     let mut entry = 0.0;
                     for &(u, a) in &target_row.entries {
                         for &(v, b) in &source.entries {
-                            entry += a * b * self.scaling_entry(u, v);
+                            entry += a * b * self.scaling_entry_fast(u, v);
                         }
                     }
                     column[target_row.row] += entry;
@@ -1537,7 +1834,10 @@ impl Scaling {
                     if psd.numel() == block.coordinates.len() =>
                 {
                     block.set_scaling(psd.congruence_scaling().iter().copied())?;
-                    block.set_scaling_factor(psd.scaling_factor().iter().copied())?;
+                    block.set_scaling_factor(
+                        psd.scaling_factor().iter().copied(),
+                        psd.scaling_is_ill_conditioned(),
+                    )?;
                 }
                 (BlockScaling::Psd(block), ConeBlock::RealPsd(psd))
                     if psd.numel() == block.coordinates.len() =>
@@ -1549,6 +1849,7 @@ impl Scaling {
                     )?;
                     block.set_scaling_factor(
                         psd.scaling_factor().iter().map(|&v| Complex64::new(v, 0.0)),
+                        psd.scaling_is_ill_conditioned(),
                     )?;
                 }
                 (BlockScaling::Orthant { scaling, .. }, ConeBlock::Nonnegative(orthant))
@@ -1603,41 +1904,49 @@ impl Scaling {
             return Ok(());
         }
         let workers = threads.max(1);
-        let has_matrix_space = self.blocks.iter().any(|b| {
+        let is_matrix_space = |block: &BlockScaling| {
             matches!(
-                b,
+                block,
                 BlockScaling::Psd(PsdBlock {
                     assembly: SchurAssembly::MatrixSpace(_),
                     ..
                 })
             )
-        });
-        if workers > 1 && !has_matrix_space && self.blocks.len() >= 4 && eq >= 128 {
+        };
+        let blocks = self.blocks.iter().zip(&layout.blocks);
+        let parallel_other = workers > 1
+            && eq >= 128
+            && self
+                .blocks
+                .iter()
+                .filter(|b| !is_matrix_space(b))
+                .take(4)
+                .count()
+                == 4;
+        for (block, spec) in blocks.clone() {
+            if workers > 1
+                && let BlockScaling::Psd(psd) = block
+                && let SchurAssembly::MatrixSpace(plan) = &psd.assembly
+            {
+                psd.add_matrix_space_dense_parallel(plan, schur, workers);
+            } else if !parallel_other {
+                Self::accumulate_block(
+                    block,
+                    spec,
+                    &mut self.schur_work,
+                    &mut SchurTarget::Dense(schur),
+                );
+            }
+        }
+        if parallel_other {
             crate::parallel::dense_columns(schur, workers, |first, columns| {
                 let mut work = SchurWork::default();
                 let mut target = SchurTarget::Columns { first, columns };
-                for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
+                for (block, spec) in blocks.clone().filter(|(b, _)| !is_matrix_space(b)) {
                     Self::accumulate_block(block, spec, &mut work, &mut target);
                 }
                 Ok(())
             })?;
-        } else {
-            for (block, spec) in self.blocks.iter().zip(&layout.blocks) {
-                match block {
-                    BlockScaling::Psd(psd)
-                        if workers > 1
-                            && matches!(&psd.assembly, SchurAssembly::MatrixSpace(_)) =>
-                    {
-                        if let SchurAssembly::MatrixSpace(plan) = &psd.assembly {
-                            psd.add_matrix_space_dense_parallel(plan, schur, workers);
-                        }
-                    }
-                    _ => {
-                        let mut target = SchurTarget::Dense(schur);
-                        Self::accumulate_block(block, spec, &mut self.schur_work, &mut target);
-                    }
-                }
-            }
         }
         for j in 0..eq {
             finite(&schur.col_as_slice(j)[j..], "Hermitian Schur matrix")?;
@@ -1777,113 +2086,32 @@ impl PsdWorkspace {
     }
 
     fn congruence(
-        mut par: Par<'_>,
+        par: Par<'_>,
         n: usize,
         g: &[Complex64],
-        x: &[Complex64],
-        gx: &mut [Complex64],
-        gxg: &mut [Complex64],
-    ) -> Result<()> {
-        let area = n
-            .checked_mul(n)
-            .ok_or_else(|| Error::new("Hermitian Schur GEMM dimension overflow"))?;
-        if g.len() < area || x.len() < area || gx.len() < area || gxg.len() < area {
-            return Err(Error::new("Hermitian Schur GEMM slice too short"));
-        }
-        let g = MatRef::from_column_major_slice(&g[..area], n, n);
-        let x = MatRef::from_column_major_slice(&x[..area], n, n);
-        let mut gx = MatMut::from_column_major_slice_mut(&mut gx[..area], n, n);
-        let mut gxg = MatMut::from_column_major_slice_mut(&mut gxg[..area], n, n);
-        let one = Complex64::new(1.0, 0.0);
-        matmul(gx.as_mut(), Accum::Replace, g, x, one, par.reborrow());
-        matmul(
-            gxg.as_mut(),
-            Accum::Replace,
-            gx.as_ref(),
-            g,
-            one,
-            par.reborrow(),
-        );
-        Ok(())
-    }
-
-    fn congruence_factored(
-        mut par: Par<'_>,
-        n: usize,
-        r: &[Complex64],
+        factor: Option<&[Complex64]>,
         x: &mut [Complex64],
         gx: &mut [Complex64],
         gxg: &mut [Complex64],
     ) -> Result<()> {
-        let area = n
+        let size = n
             .checked_mul(n)
             .ok_or_else(|| Error::new("Hermitian Schur GEMM dimension overflow"))?;
-        if r.len() < area || x.len() < area || gx.len() < area || gxg.len() < area {
+        if [g.len(), x.len(), gx.len(), gxg.len()]
+            .into_iter()
+            .any(|len| len < size)
+            || factor.is_some_and(|r| r.len() < size)
+        {
             return Err(Error::new("Hermitian Schur GEMM slice too short"));
         }
-        let r_ref = MatRef::from_column_major_slice(&r[..area], n, n);
-        let one = Complex64::new(1.0, 0.0);
-        // Evaluate H(X) = G X G = R (R^H X R) R^H via the lower-condition-number
-        // NT factor R so rounding error in the small-slack subspace scales with
-        // ||R||^2 instead of ||G||^2 = ||R||^4.
-        {
-            let x_ref = MatRef::from_column_major_slice(&x[..area], n, n);
-            let mut gx_mut = MatMut::from_column_major_slice_mut(&mut gx[..area], n, n);
-            matmul(
-                gx_mut.as_mut(),
-                Accum::Replace,
-                r_ref.adjoint(),
-                x_ref,
-                one,
-                par.reborrow(),
-            );
-        }
-        {
-            let gx_ref = MatRef::from_column_major_slice(&gx[..area], n, n);
-            let mut x_mut = MatMut::from_column_major_slice_mut(&mut x[..area], n, n);
-            matmul(
-                x_mut.as_mut(),
-                Accum::Replace,
-                gx_ref,
-                r_ref,
-                one,
-                par.reborrow(),
-            );
-        }
-        // Symmetrize T = R^H X R before applying R T R^H.
-        for j in 0..n {
-            let diag = x[j + j * n].re;
-            x[j + j * n] = Complex64::new(diag, 0.0);
-            for i in 0..j {
-                let sym = 0.5 * (x[i + j * n] + x[j + i * n].conj());
-                x[i + j * n] = sym;
-                x[j + i * n] = sym.conj();
-            }
-        }
-        {
-            let t_ref = MatRef::from_column_major_slice(&x[..area], n, n);
-            let mut gx_mut = MatMut::from_column_major_slice_mut(&mut gx[..area], n, n);
-            matmul(
-                gx_mut.as_mut(),
-                Accum::Replace,
-                r_ref,
-                t_ref,
-                one,
-                par.reborrow(),
-            );
-        }
-        {
-            let gx_ref = MatRef::from_column_major_slice(&gx[..area], n, n);
-            let mut gxg_mut = MatMut::from_column_major_slice_mut(&mut gxg[..area], n, n);
-            matmul(
-                gxg_mut.as_mut(),
-                Accum::Replace,
-                gx_ref,
-                r_ref.adjoint(),
-                one,
-                par.reborrow(),
-            );
-        }
+        crate::linalg::nt_congruence(
+            MatRef::from_column_major_slice(&g[..size], n, n),
+            factor.map(|r| MatRef::from_column_major_slice(&r[..size], n, n)),
+            MatMut::from_column_major_slice_mut(&mut x[..size], n, n),
+            MatMut::from_column_major_slice_mut(&mut gx[..size], n, n),
+            MatMut::from_column_major_slice_mut(&mut gxg[..size], n, n),
+            par,
+        );
         Ok(())
     }
 
@@ -1904,15 +2132,19 @@ impl PsdWorkspace {
             coordinate.write(n, x, value);
         }
         crate::parallel::with_psd_par(self.threads, n, |par| {
-            if block.has_r {
-                Self::congruence_factored(par, n, &block.r, x, gx, gxg)
-            } else {
-                Self::congruence(par, n, &block.g, x, gx, gxg)
-            }
+            Self::congruence(
+                par,
+                n,
+                &block.g,
+                block.has_r.then_some(block.r.as_slice()),
+                x,
+                gx,
+                gxg,
+            )
         })?;
         for (&coordinate, target) in block.coordinates.iter().zip(out) {
             let (i, j) = coordinate.indices();
-            let symmetric = 0.5 * gxg[i + j * n] + 0.5 * gxg[j + i * n].conj();
+            let symmetric = gxg[i + j * n];
             if !symmetric.re.is_finite() || !symmetric.im.is_finite() {
                 return Err(Error::new("nonfinite Hermitian Schur congruence"));
             }
@@ -2036,14 +2268,15 @@ impl SchurBackend for HermitianKktBackend {
         let eq = self.layout.eq;
         match &mut self.schur_storage {
             HermitianSchurStorage::Dense { buffer, factor } => {
-                let schur = buffer.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                self.scaling
-                    .assemble_dense(&self.layout, schur, self.threads)?;
                 if eq > 0 {
-                    let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SchurFactor::from_checked_lower_owned_with_threads(
-                        schur,
+                    *factor = Some(SchurFactor::factor_schur(
+                        buffer,
+                        eq,
                         self.threads,
+                        |schur| {
+                            self.scaling
+                                .assemble_dense(&self.layout, schur, self.threads)
+                        },
                     )?);
                 }
             }
@@ -2122,14 +2355,25 @@ mod tests {
             let area = side * side;
             let mut gx = vec![Complex64::default(); area];
             let mut gxg = gx.clone();
-            let g: Vec<_> = (0..area)
+            let mut g: Vec<_> = (0..area)
                 .map(|i| Complex64::new((i as f64 - 1.25) / 7.0, (i as f64 + 2.0) / 9.0))
                 .collect();
+            let make_hermitian = |a: &mut [Complex64]| {
+                for j in 0..side {
+                    a[j + j * side].im = 0.0;
+                    for i in 0..j {
+                        a[j + i * side] = a[i + j * side].conj();
+                    }
+                }
+            };
+            make_hermitian(&mut g);
             for shift in [0.0, 0.7] {
-                let x: Vec<_> = (0..area)
+                let mut x: Vec<_> = (0..area)
                     .map(|i| Complex64::new(shift + (i as f64 - 2.0) / 3.0, 1.0 - i as f64 / 11.0))
                     .collect();
-                PsdWorkspace::congruence(Par::Seq, side, &g, &x, &mut gx, &mut gxg).unwrap();
+                make_hermitian(&mut x);
+                PsdWorkspace::congruence(Par::Seq, side, &g, None, &mut x, &mut gx, &mut gxg)
+                    .unwrap();
                 let saved_gx = gx.clone();
                 let saved_gxg = gxg.clone();
                 if side <= 5 {
@@ -2152,14 +2396,30 @@ mod tests {
                     }
                 }
                 assert!(
-                    PsdWorkspace::congruence(Par::Seq, side, &g, &x[..area - 1], &mut gx, &mut gxg)
-                        .is_err()
+                    PsdWorkspace::congruence(
+                        Par::Seq,
+                        side,
+                        &g,
+                        None,
+                        &mut x[..area - 1],
+                        &mut gx,
+                        &mut gxg
+                    )
+                    .is_err()
                 );
                 assert_eq!(gx, saved_gx);
                 assert_eq!(gxg, saved_gxg);
                 assert!(
-                    PsdWorkspace::congruence(Par::Seq, side, &g, &x, &mut gx, &mut gxg[..area - 1])
-                        .is_err()
+                    PsdWorkspace::congruence(
+                        Par::Seq,
+                        side,
+                        &g,
+                        None,
+                        &mut x,
+                        &mut gx,
+                        &mut gxg[..area - 1]
+                    )
+                    .is_err()
                 );
                 assert_eq!(gxg, saved_gxg);
             }
@@ -2418,7 +2678,7 @@ mod tests {
         assert!(matches!(
             &solver.backend.scaling.blocks[0],
             BlockScaling::Psd(PsdBlock {
-                assembly: SchurAssembly::Sparse(_),
+                assembly: SchurAssembly::Sparse(_) | SchurAssembly::SparsePlan(_),
                 ..
             })
         ));
@@ -2667,6 +2927,7 @@ mod tests {
                 SchurAssembly::Singleton(_) => "singleton",
                 SchurAssembly::ActiveHessian(_) => "active_hessian",
                 SchurAssembly::MatrixSpace(_) => "matrix_space",
+                SchurAssembly::SparsePlan(_) => "sparse_plan",
                 SchurAssembly::Sparse(_) => "sparse",
             };
             assert_eq!(actual_kind, expect, "unexpected strategy for n={n}");
@@ -2789,6 +3050,69 @@ mod tests {
             }
         }
         check_block(n, &ms_terms, eq, "matrix_space");
+
+        // 4. SparsePlan strategy (unique coordinates across rows, mixing Diag/Real/Imag)
+        let sp_n = 4;
+        let sp_eq = 6;
+        let mut sp_terms = Vec::new();
+        for c in 0..(sp_n * sp_n) {
+            sp_terms.push(Coefficient {
+                row: c % sp_eq,
+                column: c,
+                value: (((c * 7 + 3) % 11) as f64 - 5.0) / 3.0,
+            });
+        }
+        check_block(sp_n, &sp_terms, sp_eq, "sparse_plan");
+    }
+
+    #[test]
+    fn mixed_dense_panels_include_each_psd_block_once() {
+        let eq = 128;
+        let side = 32;
+        let small_blocks = 5;
+        let n = side * side + small_blocks * 4;
+        let mut cones = vec![ConeSpec::Zero(eq), ConeSpec::HermitianPsd(side)];
+        cones.extend(std::iter::repeat_n(ConeSpec::HermitianPsd(2), small_blocks));
+        let mut e = vec![vec![0.; n]; eq];
+        for k in 0..side * side {
+            e[k % eq][k] = 1.0;
+            e[(k + 11) % eq][k] = -0.3;
+        }
+        for b in 0..small_blocks {
+            for k in 0..4 {
+                e[(b * 17 + k) % eq][side * side + 4 * b + k] = 0.7;
+            }
+        }
+        let layout = Layout::new(&selector(&e, &vec![1.0; n]), &cones).unwrap();
+        let mut scaling = Scaling::new(&layout, 4).unwrap();
+        assert!(matches!(
+            &scaling.blocks[0],
+            BlockScaling::Psd(PsdBlock {
+                assembly: SchurAssembly::MatrixSpace(_),
+                ..
+            })
+        ));
+        for block in &mut scaling.blocks {
+            let BlockScaling::Psd(p) = block else {
+                unreachable!()
+            };
+            let n = p.side;
+            p.set_scaling(
+                (0..n * n).map(|k| Complex64::new(if k / n == k % n { 2.0 } else { 0.01 }, 0.0)),
+            )
+            .unwrap();
+        }
+        let mut serial = Matrix::zeros(eq, eq);
+        let mut parallel = Matrix::zeros(eq, eq);
+        scaling.assemble_dense(&layout, &mut serial, 1).unwrap();
+        scaling.assemble_dense(&layout, &mut parallel, 4).unwrap();
+        for j in 0..eq {
+            assert_close(
+                &parallel.col_as_slice(j)[j..],
+                &serial.col_as_slice(j)[j..],
+                1e-12,
+            );
+        }
     }
 
     #[test]

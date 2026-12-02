@@ -138,7 +138,7 @@ pub(crate) fn check_openblas_lp64() -> Result<()> {
 
 /// Factor only the lower triangle in place without touching the upper triangle.
 /// Only for internal triangular solves that strictly read the lower triangle.
-pub(crate) fn factor_lower_owned_unzeroed(mut factor: Matrix) -> Result<Matrix> {
+pub(crate) fn try_factor_lower_in_place(factor: &mut Matrix) -> Result<bool> {
     let n = factor.nrows();
     if n != factor.ncols() {
         return Err(Error::new("LAPACK requires square matrix"));
@@ -186,8 +186,11 @@ pub(crate) fn factor_lower_owned_unzeroed(mut factor: Matrix) -> Result<Matrix> 
             1,
         );
     }
+    if info > 0 {
+        return Ok(false);
+    }
     check_info(info)?;
-    Ok(factor)
+    Ok(true)
 }
 
 /// Solve `L L^T X = B` in place using the lower Cholesky factor `L` via native LAPACK `dpotrs`.

@@ -2,6 +2,95 @@
 use crate::{Error, Result};
 pub type Matrix = colmat::Mat<f64>;
 
+/// Compute a product known to be self-adjoint and complete it from its upper triangle.
+pub(crate) fn hermitian_product<T, R>(
+    mut out: colmat::MatMut<'_, T>,
+    lhs: colmat::MatRef<'_, T>,
+    rhs: colmat::MatRef<'_, R>,
+    par: colmat::Par<'_>,
+) where
+    T: colmat::traits::ComplexField,
+    R: colmat::traits::Conjugate<Canonical = T>,
+{
+    use colmat::linalg::matmul::triangular::{
+        BlockStructure::{Rectangular, TriangularUpper},
+        matmul,
+    };
+    matmul(
+        out.as_mut(),
+        TriangularUpper,
+        colmat::Accum::Replace,
+        lhs,
+        Rectangular,
+        rhs,
+        Rectangular,
+        T::one_impl(),
+        par,
+    );
+    for j in 0..out.ncols() {
+        if !T::IS_REAL {
+            out[(j, j)] = T::from_real_impl(&T::real_part_impl(&out[(j, j)]));
+        }
+        for i in 0..j {
+            out[(j, i)] = T::conj_impl(&out[(i, j)]);
+        }
+    }
+}
+
+/// For `G = R R^H`, `||R||_F^2 * ||R^-1||_F^2 = tr(G) * tr(G^-1) >= kappa_2(G)`.
+/// This rotation-invariant check detects ill-conditioning even when all diagonals
+/// of `G` are O(1), switching to factored `R (R^H X R) R^H` before `G X G` loses digits.
+pub(crate) fn nt_scaling_ill_conditioned(side: usize, r_frob_sq: f64, r_inv_frob_sq: f64) -> bool {
+    if side <= 1 {
+        return false;
+    }
+    let n = side as f64;
+    let prod = r_frob_sq * r_inv_frob_sq;
+    !prod.is_finite() || prod >= 1e3 * n * n
+}
+
+pub(crate) fn nt_congruence<T: colmat::traits::ComplexField>(
+    g: colmat::MatRef<'_, T>,
+    factor: Option<colmat::MatRef<'_, T>>,
+    mut x: colmat::MatMut<'_, T>,
+    mut scratch: colmat::MatMut<'_, T>,
+    out: colmat::MatMut<'_, T>,
+    mut par: colmat::Par<'_>,
+) {
+    use colmat::Accum::Replace;
+    use colmat::linalg::matmul::matmul;
+    if let Some(r) = factor {
+        matmul(
+            scratch.as_mut(),
+            Replace,
+            r.adjoint(),
+            x.as_ref(),
+            T::one_impl(),
+            par.reborrow(),
+        );
+        hermitian_product(x.as_mut(), scratch.as_ref(), r, par.reborrow());
+        matmul(
+            scratch.as_mut(),
+            Replace,
+            r,
+            x.as_ref(),
+            T::one_impl(),
+            par.reborrow(),
+        );
+        hermitian_product(out, scratch.as_ref(), r.adjoint(), par);
+    } else {
+        matmul(
+            scratch.as_mut(),
+            Replace,
+            g,
+            x.as_ref(),
+            T::one_impl(),
+            par.reborrow(),
+        );
+        hermitian_product(out, scratch.as_ref(), g, par);
+    }
+}
+
 /// Inner product of two slices of equal length.
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(&x, &y)| x * y).sum()
@@ -214,36 +303,117 @@ impl SpdFactor {
     /// The assembler has checked the lower triangle. Neither the factor nor
     /// the downstream triangular solves need the strict upper triangle.
     pub(crate) fn from_checked_lower_owned_with_threads(a: Matrix, threads: usize) -> Result<Self> {
+        let mut a = a;
+        if !Self::try_factor_lower(&mut a, threads)? {
+            return Err(Error::new("matrix is not positive definite"));
+        }
+        Self::from_lower_diag_checked(a, threads)
+    }
+
+    /// Reuse the same allocation on retry. A failed pivot destroys the lower
+    /// triangle, so reassemble before shifting. Only the preconditioner sees
+    /// the shift; refinement still evaluates the original KKT operator.
+    pub(crate) fn factor_schur(
+        buffer: &mut Option<Matrix>,
+        n: usize,
+        threads: usize,
+        mut assemble: impl FnMut(&mut Matrix) -> Result<()>,
+    ) -> Result<Self> {
+        assemble(buffer.get_or_insert_with(|| Matrix::zeros(n, n)))?;
+        let mut a = buffer.take().expect("assembled Schur matrix");
+        for relative_shift in [0.0, 1e-13, 1e-12] {
+            if relative_shift != 0.0 {
+                assemble(&mut a)?;
+                let mut largest = 0.0_f64;
+                for j in 0..a.nrows() {
+                    let d = a[(j, j)];
+                    if !d.is_finite() || d <= 0.0 {
+                        return Err(Error::new(
+                            "Schur regularization requires positive finite diagonals",
+                        ));
+                    }
+                    largest = largest.max(d);
+                }
+                for j in 0..a.nrows() {
+                    a[(j, j)] += relative_shift * largest;
+                }
+            }
+            if Self::try_factor_lower(&mut a, threads)? {
+                return Self::from_lower_diag_checked(a, threads);
+            }
+        }
+        Err(Error::new(
+            "Schur matrix is not positive definite after regularization",
+        ))
+    }
+
+    fn try_factor_lower(a: &mut Matrix, threads: usize) -> Result<bool> {
         let n = a.nrows();
         if n == 0 || n != a.ncols() {
             return Err(Error::new("expected nonempty square matrix"));
         }
         #[cfg(feature = "native-lapack")]
-        let l = crate::native_lapack::factor_lower_owned_unzeroed(a)?;
+        {
+            let _ = threads;
+            crate::native_lapack::try_factor_lower_in_place(a)
+        }
         #[cfg(not(feature = "native-lapack"))]
-        let l = {
+        {
             use colmat::dyn_stack::{MemBuffer, MemStack};
             use colmat::linalg::cholesky::llt::factor::{
                 cholesky_in_place, cholesky_in_place_scratch,
             };
-            let mut l = a;
             crate::parallel::with_par(threads.min(n.div_ceil(256)), n >= 512, |par| {
                 let req = cholesky_in_place_scratch::<f64>(n, par.shape(), Default::default());
                 let mut scratch = MemBuffer::try_new(req)
                     .map_err(|_| Error::new("cannot allocate dense Schur factor scratch"))?;
-                cholesky_in_place(
-                    l.as_mut(),
+                Ok(cholesky_in_place(
+                    a.as_mut(),
                     Default::default(),
                     par,
                     MemStack::new(&mut scratch),
                     Default::default(),
                 )
-                .map_err(|_| Error::new("matrix is not positive definite"))
-            })?;
-            l
-        };
-        Self::from_lower_diag_checked(l, threads)
+                .is_ok())
+            })
+        }
     }
+    pub(crate) fn schur_qr_fits(rows: usize, cols: usize, limit: usize) -> bool {
+        use colmat::linalg::qr::no_pivoting::factor::{
+            qr_in_place_scratch, recommended_block_size,
+        };
+        use colmat::linalg::temp_mat_scratch;
+        // First rule out overflow or a basis larger than the budget. The
+        // allocation queries below use a padded column stride.
+        if cols == 0
+            || rows < cols
+            || rows
+                .checked_add(15)
+                .and_then(|r| r.checked_mul(cols))
+                .and_then(|v| v.checked_mul(8))
+                .is_none_or(|v| v > limit)
+        {
+            return false;
+        }
+        let block = recommended_block_size::<f64>(rows, cols);
+        let req = qr_in_place_scratch::<f64>(
+            rows,
+            cols,
+            block,
+            colmat::Par::Seq.shape(),
+            Default::default(),
+        );
+        [
+            temp_mat_scratch::<f64>(rows, cols),
+            temp_mat_scratch::<f64>(cols, cols),
+            temp_mat_scratch::<f64>(block, cols),
+            req,
+        ]
+        .iter()
+        .try_fold(0usize, |sum, r| sum.checked_add(r.size_bytes()))
+        .is_some_and(|bytes| bytes <= limit)
+    }
+
     /// Recover the allocation only when the old factor is no longer needed.
     pub(crate) fn into_matrix(self) -> Matrix {
         self.l
@@ -338,6 +508,92 @@ impl SpdFactor {
         Ok(out)
     }
 }
+/// Packed QR of W F' for a Schur system whose normal equations lose pivots.
+pub(crate) struct SchurQr {
+    basis: Matrix,
+    coeff: Matrix,
+    scratch: colmat::dyn_stack::MemBuffer,
+}
+impl SchurQr {
+    pub(crate) fn new(mut basis: Matrix, threads: usize) -> Result<Self> {
+        use colmat::dyn_stack::{MemBuffer, MemStack};
+        use colmat::linalg::qr::no_pivoting::factor::{
+            qr_in_place, qr_in_place_scratch, recommended_block_size,
+        };
+        let (m, n) = basis.shape();
+        let block = recommended_block_size::<f64>(m, n);
+        let mut coeff = Matrix::zeros(block, n);
+        crate::parallel::with_par(threads, n >= 512, |par| -> Result<()> {
+            let req = qr_in_place_scratch::<f64>(m, n, block, par.shape(), Default::default());
+            let mut mem = MemBuffer::try_new(req)
+                .map_err(|_| Error::new("cannot allocate Schur QR workspace"))?;
+            qr_in_place(
+                basis.as_mut(),
+                coeff.as_mut(),
+                par,
+                MemStack::new(&mut mem),
+                Default::default(),
+            );
+            Ok(())
+        })?;
+        for j in 0..n {
+            crate::finite(&basis.col_as_slice(j)[..=j], "Schur QR factor")?;
+            if basis[(j, j)] == 0.0 {
+                return Err(Error::new("singular Schur square root"));
+            }
+        }
+        let scratch = MemBuffer::new(colmat::linalg::temp_mat_scratch::<f64>(block, 1));
+        Ok(Self {
+            basis,
+            coeff,
+            scratch,
+        })
+    }
+
+    /// Solve R' w_head = -(t + F u), R y = w_head + (Q' W q)_head.
+    /// Q [w_head; -(Q' W q)_tail] is W v without subtraction in H v.
+    pub(crate) fn solve(&mut self, w: &mut [f64], y: &mut Matrix) {
+        use colmat::linalg::householder::{
+            apply_block_householder_sequence_on_the_left_in_place_with_conj as apply_q,
+            apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj as apply_qt,
+        };
+        use colmat::{Conj, MatMut, Par, dyn_stack::MemStack};
+        let (m, n) = self.basis.shape();
+        let qr = self.basis.as_ref();
+        let r = qr.subrows(0, n);
+        apply_qt(
+            qr,
+            self.coeff.as_ref(),
+            Conj::No,
+            MatMut::from_column_major_slice_mut(w, m, 1),
+            Par::Seq,
+            MemStack::new(&mut self.scratch),
+        );
+        colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
+            r.transpose(),
+            y.as_mut(),
+            Par::Seq,
+        );
+        for (wi, yi) in w[..n].iter_mut().zip(y.col_as_slice_mut(0)) {
+            let head = *yi;
+            *yi += *wi;
+            *wi = head;
+        }
+        for v in &mut w[n..] {
+            *v = -*v;
+        }
+        colmat::linalg::triangular_solve::solve_upper_triangular_in_place(r, y.as_mut(), Par::Seq);
+        apply_q(
+            qr,
+            self.coeff.as_ref(),
+            Conj::No,
+            MatMut::from_column_major_slice_mut(w, m, 1),
+            Par::Seq,
+            MemStack::new(&mut self.scratch),
+        );
+    }
+}
+
 pub fn min_eigenvalue(a: &Matrix) -> Result<f64> {
     check_symmetric(a)?;
     let eigen = a
@@ -369,6 +625,50 @@ mod owned_factor_tests {
             (0..n).map(|k| b(i, k) * b(j, k)).sum::<f64>()
                 + if i == j { 0.5 + i as f64 / 10. } else { 0. }
         })
+    }
+
+    #[test]
+    fn parallel_cholesky_solves_from_the_lower_triangle() {
+        let n = 600;
+        // SPD diagonal plus a dense rank-one update. Poison the unused triangle.
+        let u: Vec<_> = (0..n).map(|i| (1 + i % 17) as f64 / 64.0).collect();
+        let sum: f64 = u.iter().sum();
+        let rhs: Vec<_> = u.iter().map(|&v| 1.0 + v * sum).collect();
+        for threads in [2, 4] {
+            let a = Matrix::from_fn(n, n, |i, j| {
+                if i < j {
+                    f64::NAN
+                } else {
+                    f64::from(i == j) + u[i] * u[j]
+                }
+            });
+            let factor = SpdFactor::from_checked_lower_owned_with_threads(a, threads).unwrap();
+            for x in factor.solve(&rhs).unwrap() {
+                assert!((x - 1.0).abs() < 2e-12, "threads={threads}, x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn schur_shift_reassembles_only_after_a_failed_pivot() {
+        for (off, expected_assemblies, succeeds) in [
+            (0.5, 1, true),
+            (1.0 + 1e-14, 2, true),
+            (1.0 + 5e-13, 3, true),
+            (1.01, 3, false),
+        ] {
+            let mut attempts = 0;
+            let factor = SpdFactor::factor_schur(&mut None, 2, 1, |a| {
+                attempts += 1;
+                a[(0, 0)] = 1.0;
+                a[(1, 0)] = off;
+                a[(1, 1)] = 1.0;
+                Ok(())
+            });
+            assert_eq!(factor.is_ok(), succeeds);
+            assert_eq!(attempts, expected_assemblies);
+        }
+        assert!(SpdFactor::factor_schur(&mut None, 2, 1, |_| Ok(())).is_err());
     }
 
     #[test]

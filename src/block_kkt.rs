@@ -739,6 +739,8 @@ pub(crate) struct BlockKktBackend {
     threads: usize,
     /// Diagonal regularization of the dense Schur factor, kept once needed.
     dense_delta: f64,
+    max_schur_bytes: usize,
+    square_root: Option<crate::linalg::SchurQr>,
 }
 
 impl BlockKktBackend {
@@ -828,6 +830,8 @@ impl BlockKktBackend {
             identity_active: false,
             threads: threads.max(1),
             dense_delta: 0.0,
+            max_schur_bytes,
+            square_root: None,
         })
     }
 }
@@ -838,6 +842,7 @@ impl BlockKktBackend {
         // old factor's allocation is safe to overwrite because refinement uses
         // the sparse original KKT operator, not the assembled Schur matrix.
         self.identity_active = false;
+        self.square_root = None;
         match &mut self.schur_storage {
             SchurStorage::Dense { buffer, factor } => {
                 if let Some(old_factor) = factor.take() {
@@ -868,7 +873,12 @@ impl BlockKktBackend {
                     if all_identity {
                         all_identity = is_identity_matrix(psd.degree(), g);
                     }
-                    self.scaling.set_block_column_major(block, g)?;
+                    self.scaling.set_nt_scaling(
+                        block,
+                        g,
+                        psd.scaling_factor(),
+                        psd.scaling_is_ill_conditioned(),
+                    )?;
                     block += 1;
                 }
                 ConeBlock::Nonnegative(nn) => {
@@ -916,13 +926,23 @@ impl BlockKktBackend {
                 let __t1 = std::time::Instant::now();
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(factor_dense_schur(
+                    let fact = factor_dense_schur(
                         &self.assembler,
                         &self.scaling,
                         schur,
                         self.threads,
                         &mut self.dense_delta,
-                    )?);
+                    )?;
+                    self.square_root = square_root_fallback(
+                        &self.layout,
+                        &self.scaling,
+                        cones,
+                        self.max_schur_bytes,
+                        self.threads,
+                        &fact,
+                        self.dense_delta > 0.0,
+                    );
+                    *factor = Some(fact);
                 }
                 crate::prof::add(crate::prof::FACTOR, __t1);
             }
@@ -935,13 +955,23 @@ impl BlockKktBackend {
                     threads,
                 )?;
                 let schur = st.fallback.take().expect("assembled Schur buffer");
-                st.fallback_factor = Some(factor_dense_schur(
+                let fact = factor_dense_schur(
                     &self.assembler,
                     &self.scaling,
                     schur,
                     threads,
                     &mut self.dense_delta,
-                )?);
+                )?;
+                self.square_root = square_root_fallback(
+                    &self.layout,
+                    &self.scaling,
+                    cones,
+                    self.max_schur_bytes,
+                    threads,
+                    &fact,
+                    self.dense_delta > 0.0,
+                );
+                st.fallback_factor = Some(fact);
                 st.dense_active = true;
             }
             SchurStorage::Sparse(st) => {
@@ -1063,13 +1093,23 @@ impl BlockKktBackend {
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     let schur = st.fallback.take().expect("assembled Schur buffer");
-                    st.fallback_factor = Some(factor_dense_schur(
+                    let fact = factor_dense_schur(
                         &self.assembler,
                         &self.scaling,
                         schur,
                         threads,
                         &mut self.dense_delta,
-                    )?);
+                    )?;
+                    self.square_root = square_root_fallback(
+                        &self.layout,
+                        &self.scaling,
+                        cones,
+                        self.max_schur_bytes,
+                        threads,
+                        &fact,
+                        self.dense_delta > 0.0,
+                    );
+                    st.fallback_factor = Some(fact);
                     st.dense_active = true;
                     crate::prof::add(crate::prof::FACTOR, __t1);
                 } else {
@@ -1096,6 +1136,35 @@ impl SchurBackend for BlockKktBackend {
 
     fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
         self.layout.ft_mul(y, out, self.threads);
+    }
+
+    fn solve_square_root(
+        &mut self,
+        t: &[f64],
+        u: &[f64],
+        work: &mut crate::structured_kkt::Work,
+    ) -> Result<bool> {
+        let Some(qr) = &mut self.square_root else {
+            return Ok(false);
+        };
+        if work.q.iter().all(|&v| v == 0.0) {
+            work.ft.fill(0.0);
+        } else {
+            self.scaling.apply_root(&work.q, &mut work.ft, false)?;
+        }
+        self.layout.f_mul(u, &mut work.eq, self.threads);
+        for ((y, &t), &fu) in work
+            .rhs_y
+            .col_as_slice_mut(0)
+            .iter_mut()
+            .zip(t)
+            .zip(&work.eq)
+        {
+            *y = -t - fu;
+        }
+        qr.solve(&mut work.ft, &mut work.rhs_y);
+        self.scaling.apply_root(&work.ft, &mut work.h, true)?;
+        Ok(true)
     }
 
     fn use_affine_slack_recovery(&self) -> bool {
@@ -1222,6 +1291,116 @@ fn factor_dense_schur(
         }
     }
     Err(error)
+}
+
+// W maps X to R' X R in isometric svec coordinates. The Schur matrix is
+// (W F')' (W F'). Preserve small singular values by factoring W F' directly
+// when cancellation in the normal equations leaves a small Cholesky pivot.
+fn scaled_constraint_basis(layout: &Layout, cones: &CompositeCone, limit: usize) -> Option<Matrix> {
+    let (n, eq) = (layout.n, layout.eq);
+    // QR needs a tall matrix, a small Householder block and its kernel scratch.
+    // Use the same padded storage sizes as colmat before allocating any of them.
+    if !SpdFactor::schur_qr_fits(n, eq, limit) {
+        return None;
+    }
+    let mut basis = Matrix::zeros(n, eq);
+    // F in column (cone coordinate) order; a coordinate may sit in several rows.
+    let f = &layout.f_csc;
+    let terms = |col: usize| {
+        f.index[f.ptr[col]..f.ptr[col + 1]]
+            .iter()
+            .zip(&f.value[f.ptr[col]..f.ptr[col + 1]])
+    };
+    let mut offset = 0;
+    for cone in cones.iter() {
+        match cone {
+            ConeBlock::Zero(_) => (),
+            ConeBlock::Nonnegative(nn) => {
+                let mut h = vec![0.0; nn.numel()];
+                nn.get_hs(&mut h);
+                for (i, &hi) in h.iter().enumerate() {
+                    for (&row, &v) in terms(offset + i) {
+                        basis[(offset + i, row)] = v * hi.sqrt();
+                    }
+                }
+                offset += h.len();
+            }
+            ConeBlock::RealPsd(psd) => {
+                let side = psd.degree();
+                let r = psd.scaling_factor();
+                let mut col = offset;
+                for b in 0..side {
+                    for a in 0..=b {
+                        for (&row, &value) in terms(col) {
+                            let value = if a == b {
+                                value
+                            } else {
+                                value * std::f64::consts::FRAC_1_SQRT_2
+                            };
+                            let dst = basis.col_as_slice_mut(row);
+                            let mut k = offset;
+                            for j in 0..side {
+                                for i in 0..=j {
+                                    let mut v = r[a + i * side] * r[b + j * side];
+                                    if a != b {
+                                        v += r[b + i * side] * r[a + j * side];
+                                    }
+                                    let scale = if i == j {
+                                        1.0
+                                    } else {
+                                        std::f64::consts::SQRT_2
+                                    };
+                                    dst[k] += value * (scale * v);
+                                    k += 1;
+                                }
+                            }
+                        }
+                        col += 1;
+                    }
+                }
+                offset = col;
+            }
+            _ => return None,
+        }
+    }
+    Some(basis)
+}
+
+/// v0.1.3's square-root fallback: when the dense Schur factor is regularized
+/// or has a pivot below `sqrt(8 eps)` of the largest one
+/// (cancellation in the normal equations), solve the KKT system through a QR
+/// factor of `W F'` instead. `HF_SCHUR_QR=0` disables it (A/B override).
+fn square_root_fallback(
+    layout: &Layout,
+    scaling: &PsdBlockDiagonal,
+    cones: &CompositeCone,
+    limit: usize,
+    threads: usize,
+    fact: &SpdFactor,
+    regularized: bool,
+) -> Option<crate::linalg::SchurQr> {
+    if std::env::var("HF_SCHUR_QR").is_ok_and(|v| v == "0") || !scaling.uses_nt_factor() {
+        return None;
+    }
+    let l = fact.lower();
+    let eq = l.nrows();
+    let (min_l, max_l) = (0..eq)
+        .map(|j| l[(j, j)])
+        .fold((f64::INFINITY, 0.0_f64), |(a, b), v| (a.min(v), b.max(v)));
+    if !regularized && min_l >= (8.0 * f64::EPSILON).sqrt() * max_l {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let qr = crate::linalg::SchurQr::new(scaled_constraint_basis(layout, cones, limit)?, threads)
+        .ok()?;
+    if schur_log() {
+        eprintln!(
+            "HF_SCHUR square-root QR fallback ({}x{eq}) in {:.2}s",
+            layout.n,
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Some(qr)
 }
 
 fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
@@ -1359,6 +1538,8 @@ mod tests {
             identity_active: false,
             threads: 1,
             dense_delta: 0.0,
+            max_schur_bytes: MAX_SCHUR_BYTES,
+            square_root: None,
         };
         let mut solver = BlockKkt::new(backend).unwrap();
         let size = 2 * n + eq;
@@ -1682,6 +1863,24 @@ mod tests {
     }
 
     #[test]
+    fn square_root_schur_direction_satisfies_the_mixed_gram_kkt_system() {
+        let (mut solver, mut cones, settings, data) = real_scaling_fixture();
+        assert!(solver.update(&cones, &settings));
+        let backend = &mut solver.backend;
+        let basis = scaled_constraint_basis(&backend.layout, &cones, MAX_SCHUR_BYTES).unwrap();
+        assert!(scaled_constraint_basis(&backend.layout, &cones, 1).is_none());
+        backend.square_root = Some(crate::linalg::SchurQr::new(basis, 1).unwrap());
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 11 % 17) as f64 - 4.0) / 3.0)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        let mut x = vec![0.0; data.n];
+        let mut z = vec![0.0; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    #[test]
     fn real_nt_scaling_matches_cone_operator_and_trait_solves() {
         let (mut solver, mut cones, settings, data) = real_scaling_fixture();
         let rhs: Vec<f64> = (0..data.n + data.m)
@@ -1861,6 +2060,8 @@ mod tests {
                 identity_active: false,
                 threads: 1,
                 dense_delta: 0.0,
+                max_schur_bytes: MAX_SCHUR_BYTES,
+                square_root: None,
             };
             for seed in 0..3 {
                 let rhs: Vec<_> = (0..data.n + data.m)

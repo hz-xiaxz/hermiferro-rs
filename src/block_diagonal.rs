@@ -19,22 +19,39 @@ pub struct PsdBlockDiagonal {
     dense: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum Operator {
+    Full,
+    Root,
+    RootAdjoint,
+}
+
 struct CongruenceWork {
+    factor: Option<Matrix>,
+    use_factor: bool,
     x: Matrix,
     gx: Matrix,
     gxg: Matrix,
 }
 
-/// `G X G` for one block, from and to its packed (scaled lower triangle) slice.
+/// `G X G` (or `R' X R` with an ill-conditioned NT factor) for one block, or
+/// the root operators, from and to its packed (scaled lower triangle) slice.
 fn apply_block(
     g: &Matrix,
     work: &mut CongruenceWork,
     input: &[f64],
     output: &mut [f64],
     threads: usize,
+    op: Operator,
 ) -> Result<()> {
     let n = g.nrows();
-    let CongruenceWork { x, gx, gxg } = work;
+    let CongruenceWork {
+        factor,
+        use_factor,
+        x,
+        gx,
+        gxg,
+    } = work;
     let mut k = 0;
     for j in 0..n {
         for i in 0..=j {
@@ -49,34 +66,47 @@ fn apply_block(
             k += 1;
         }
     }
-    crate::parallel::with_psd_par(threads, n, |mut par| {
-        colmat::linalg::matmul::matmul(
-            gx.as_mut(),
-            colmat::Accum::Replace,
-            g.as_ref(),
-            x.as_ref(),
-            1.0,
-            par.reborrow(),
-        );
-        colmat::linalg::matmul::matmul(
-            gxg.as_mut(),
-            colmat::Accum::Replace,
-            gx.as_ref(),
-            g.as_ref(),
-            1.0,
-            par,
-        );
-    });
-    crate::linalg::check_finite(gxg)?;
+    match op {
+        Operator::Full => crate::parallel::with_psd_par(threads, n, |par| {
+            crate::linalg::nt_congruence(
+                g.as_ref(),
+                factor.as_ref().filter(|_| *use_factor).map(Matrix::as_ref),
+                x.as_mut(),
+                gx.as_mut(),
+                gxg.as_mut(),
+                par,
+            );
+        }),
+        Operator::Root | Operator::RootAdjoint => {
+            let r = factor
+                .as_ref()
+                .ok_or_else(|| Error::new("missing NT factor"))?
+                .as_ref();
+            let right = if matches!(op, Operator::Root) {
+                r
+            } else {
+                r.transpose()
+            };
+            colmat::linalg::matmul::matmul(
+                gx.as_mut(),
+                colmat::Accum::Replace,
+                right.transpose(),
+                x.as_ref(),
+                1.0,
+                colmat::Par::Seq,
+            );
+            crate::linalg::hermitian_product(gxg.as_mut(), gx.as_ref(), right, colmat::Par::Seq);
+        }
+    }
     k = 0;
     for j in 0..n {
         for i in 0..=j {
-            // Average the two triangles, as NT congruences do, to remove roundoff asymmetry.
-            output[k] = if i == j {
-                gxg[(i, j)]
-            } else {
-                (0.5 * gxg[(i, j)] + 0.5 * gxg[(j, i)]) * std::f64::consts::SQRT_2
-            };
+            output[k] = gxg[(i, j)]
+                * if i == j {
+                    1.0
+                } else {
+                    std::f64::consts::SQRT_2
+                };
             if !output[k].is_finite() {
                 return Err(Error::new("PSD operator output overflow"));
             }
@@ -89,6 +119,8 @@ fn apply_block(
 impl CongruenceWork {
     fn new(side: usize) -> Self {
         Self {
+            factor: None,
+            use_factor: false,
             x: Matrix::zeros(side, side),
             gx: Matrix::zeros(side, side),
             gxg: Matrix::zeros(side, side),
@@ -139,6 +171,10 @@ impl PsdBlockDiagonal {
         })
     }
 
+    pub(crate) fn uses_nt_factor(&self) -> bool {
+        self.work.iter().any(|w| w.use_factor)
+    }
+
     pub fn blocks(&self) -> &[Matrix] {
         &self.blocks
     }
@@ -171,6 +207,38 @@ impl PsdBlockDiagonal {
         if n == 1 {
             self.scalar_g[self.scalar_slot[index]] = values[0];
         }
+        self.work[index].factor = None;
+        self.work[index].use_factor = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_nt_scaling(
+        &mut self,
+        index: usize,
+        g: &[f64],
+        r: &[f64],
+        ill_conditioned: bool,
+    ) -> Result<()> {
+        let cached = self
+            .work
+            .get_mut(index)
+            .ok_or_else(|| Error::new("PSD block index out of range"))?;
+        if r.len() != g.len() {
+            return Err(Error::new("NT factor dimension mismatch"));
+        }
+        crate::finite(r, "real NT factor")?;
+        let factor = cached.factor.take();
+        self.set_block_column_major(index, g)?;
+        let n = self.blocks[index].nrows();
+        if n > 1 {
+            let mut factor = factor.unwrap_or_else(|| Matrix::zeros(n, n));
+            for (j, column) in r.chunks_exact(n).enumerate() {
+                factor.col_as_slice_mut(j).copy_from_slice(column);
+            }
+            let work = &mut self.work[index];
+            work.use_factor = ill_conditioned;
+            work.factor = Some(factor);
+        }
         Ok(())
     }
 
@@ -188,6 +256,25 @@ impl PsdBlockDiagonal {
         self.apply_pooled(input, output, threads, None)
     }
 
+    pub(crate) fn apply_root(
+        &mut self,
+        input: &[f64],
+        output: &mut [f64],
+        adjoint: bool,
+    ) -> Result<()> {
+        self.apply_operator(
+            input,
+            output,
+            1,
+            None,
+            if adjoint {
+                Operator::RootAdjoint
+            } else {
+                Operator::Root
+            },
+        )
+    }
+
     /// [`Self::apply`] with up to `threads` threads for wide blocks' products
     /// and, given a pool, contiguous groups of blocks below side 128 (whose
     /// products are sequential anyway) on the pool's workers.
@@ -198,14 +285,27 @@ impl PsdBlockDiagonal {
         threads: usize,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<()> {
+        self.apply_operator(input, output, threads, pool, Operator::Full)
+    }
+
+    fn apply_operator(
+        &mut self,
+        input: &[f64],
+        output: &mut [f64],
+        threads: usize,
+        pool: Option<&rayon::ThreadPool>,
+        op: Operator,
+    ) -> Result<()> {
         let width = *self.offsets.last().unwrap();
         if input.len() != width || output.len() != width {
             return Err(Error::new("PSD operator dimension mismatch"));
         }
         crate::finite(input, "PSD operator input")?;
         for (&k, &gv) in self.scalar_at.iter().zip(&self.scalar_g) {
-            // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1 matmuls.
-            let v = (gv * input[k]) * gv;
+            // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1
+            // matmuls, or g x for the root operators.
+            let v = gv * input[k];
+            let v = if matches!(op, Operator::Full) { v * gv } else { v };
             if !v.is_finite() {
                 return Err(Error::new("PSD operator output overflow"));
             }
@@ -233,6 +333,7 @@ impl PsdBlockDiagonal {
                     &input[range.clone()],
                     &mut output[range],
                     threads,
+                    op,
                 )?;
             }
             return Ok(());
@@ -274,6 +375,7 @@ impl PsdBlockDiagonal {
                             &input[offsets[b]..offsets[b + 1]],
                             &mut o[range],
                             1,
+                            op,
                         )
                     });
                 });
@@ -357,5 +459,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unsquared_nt_factor_preserves_the_small_eigenspace() {
+        // Orthogonal columns with singular-value ratio 1e5. For u=(1,-3),
+        // G u = (10 b^2) u, hence H(u u') = (10 b^2)^2 u u'.
+        let (a, b) = (1e4, 0.1);
+        let r = [3.0 * a, a, b, -3.0 * b];
+        let cross = 3.0 * a * a - 3.0 * b * b;
+        let g = [9.0 * a * a + b * b, cross, cross, a * a + 9.0 * b * b];
+        let x = [1.0, -3.0 * std::f64::consts::SQRT_2, 9.0];
+        let mut scaling = PsdBlockDiagonal::identity(&[2]).unwrap();
+        scaling.set_nt_scaling(0, &g, &r, true).unwrap();
+        let mut result = [0.0; 3];
+        scaling.apply(&x, &mut result).unwrap();
+        for (v, xi) in result.iter().zip(x) {
+            assert!((v - 100.0 * b.powi(4) * xi).abs() < 1e-10, "{result:?}");
+        }
+        scaling.set_block_column_major(0, &g).unwrap();
+        assert!(!scaling.uses_nt_factor());
+        scaling.apply(&x, &mut result).unwrap();
+        assert!((result[0] - 100.0 * b.powi(4)).abs() > 1e-8);
     }
 }
