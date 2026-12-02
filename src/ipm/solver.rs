@@ -1205,6 +1205,7 @@ impl IpmSolver {
                     .check_termination(&self.residuals, &self.settings, iter, true);
             let candidate_status = self.info.status;
 
+            let checked = check.is_some() && candidate_status.is_candidate();
             if let (Some(validator), true) = (check.as_deref_mut(), candidate_status.is_candidate())
             {
                 self.solution
@@ -1276,7 +1277,12 @@ impl IpmSolver {
                 no_improve = 0;
             } else if best.is_some() {
                 no_improve += 1;
-                if no_improve >= STALL_ITERS {
+                let limit = if rejected_status.is_some() && !checked {
+                    STALL_AFTER_REJECTION
+                } else {
+                    STALL_ITERS
+                };
+                if no_improve >= limit {
                     self.info.status = IpmStatus::InsufficientProgress;
                     break;
                 }
@@ -1514,6 +1520,13 @@ const NEAR_MERIT: f64 = 100.0;
 /// Iterations without improving the best iterate near convergence before
 /// the solve stops.
 const STALL_ITERS: u32 = 2;
+/// The same once the original-data check has rejected a converged iterate,
+/// for an iterate the check does not see (the IPM's own test fails). Such an
+/// iterate can be neither accepted nor kept as the best rejected point, so
+/// one that does not improve the merit either cannot be returned. On pw_P3_n
+/// and pw_P2_n the next iterate did not improve anything either; stopping
+/// one iteration earlier returns the same point.
+const STALL_AFTER_REJECTION: u32 = 1;
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     debug_assert_eq!(a.len(), b.len());

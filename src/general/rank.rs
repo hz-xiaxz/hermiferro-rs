@@ -169,6 +169,28 @@ impl EqualityReduction {
         {
             return false;
         }
+        if width >= PAR_GRAM_MIN_WIDTH {
+            let t_s = Instant::now();
+            let sparse = sparse_gram_ok(
+                &self.a,
+                columns,
+                local_row,
+                width,
+                self.zero_rows,
+                GRAM_SHIFT,
+                max_bytes,
+                threads,
+            );
+            if crate::prof::on() {
+                eprintln!(
+                    "HF_RANK sparse gram {sparse:?} in {:.3}s",
+                    t_s.elapsed().as_secs_f64()
+                );
+            }
+            if sparse == Some(true) {
+                return true;
+            }
+        }
         let t_b = Instant::now();
         let mut gram = lower_gram(&self.a, columns, local_row, width, self.zero_rows, threads);
         if crate::prof::on() && width >= PAR_GRAM_MIN_WIDTH {
@@ -194,6 +216,153 @@ impl EqualityReduction {
         };
         crate::linalg::SpdFactor::from_checked_lower_owned_with_threads(gram, threads).is_ok()
     }
+}
+
+/// Sparse sufficient version of the shifted Gram test. Columns with more than
+/// `max(64, width / 64)` entries are left out unless one is the only column
+/// covering a row. The left-out Gram terms are positive semidefinite, so if
+/// `G_s - shift I` is positive definite, `G - shift I` is too; `shift` comes
+/// from the diagonal of the full `G`. `Some(false)` and `None` (an empty row,
+/// the memory guard) are inconclusive and fall back to the dense test.
+///
+/// The dense test of pw_P3_n's 7012-row component (16 threads, Xeon w9-3595X)
+/// took about 0.8 s, mostly the dense Cholesky; this one takes about 0.3 s.
+#[allow(clippy::too_many_arguments)]
+fn sparse_gram_ok(
+    a: &CscMatrix,
+    columns: &[&[Coefficient]],
+    local_row: &[usize],
+    width: usize,
+    zero_rows: usize,
+    gram_shift: f64,
+    max_bytes: usize,
+    threads: usize,
+) -> Option<bool> {
+    let dense_min = (width / 64).max(64);
+    let mut diag = vec![0.0f64; width];
+    let mut all: Vec<Vec<(usize, f64)>> = Vec::with_capacity(columns.len());
+    for terms in columns {
+        let mut col: Vec<(usize, f64)> = equality_column(a, terms[0].column, zero_rows)
+            .map(|(row, value)| (local_row[row], value))
+            .collect();
+        for &(r, v) in &col {
+            diag[r] += v * v;
+        }
+        col.sort_unstable_by_key(|e| e.0);
+        all.push(col);
+    }
+    // Keep a dense column when it is the only one covering some row.
+    let mut covered = vec![false; width];
+    for col in all.iter().filter(|c| c.len() <= dense_min) {
+        for &(r, _) in col {
+            covered[r] = true;
+        }
+    }
+    let mut ptr = Vec::with_capacity(columns.len() + 1);
+    ptr.push(0);
+    let mut entries: Vec<(usize, f64)> = Vec::new();
+    let mut dropped = 0usize;
+    for col in &all {
+        if col.len() > dense_min && col.iter().all(|&(r, _)| covered[r]) {
+            dropped += 1;
+            continue;
+        }
+        for &(r, _) in col {
+            covered[r] = true;
+        }
+        entries.extend_from_slice(col);
+        ptr.push(entries.len());
+    }
+    drop(all);
+    let largest = diag.iter().copied().fold(0.0, f64::max);
+    let shift = gram_shift * largest;
+    if !shift.is_finite() || shift <= 0.0 {
+        return None;
+    }
+    let ncols = ptr.len() - 1;
+    let mut row_ptr = vec![0usize; width + 1];
+    for e in &entries {
+        row_ptr[e.0 + 1] += 1;
+    }
+    for j in 0..width {
+        row_ptr[j + 1] += row_ptr[j];
+    }
+    let mut next = row_ptr.clone();
+    let mut occ = vec![(0usize, 0usize); entries.len()];
+    for c in 0..ncols {
+        let end = ptr[c + 1];
+        for (p, &(j, _)) in entries.iter().enumerate().take(end).skip(ptr[c]) {
+            occ[next[j]] = (p, end);
+            next[j] += 1;
+        }
+    }
+    drop(next);
+    // Column j of the lower triangle: rows >= j sharing a kept column with j.
+    let column = |j: usize, acc: &mut [f64], seen: &mut Vec<usize>| -> (Vec<usize>, Vec<f64>) {
+        for &(p, end) in &occ[row_ptr[j]..row_ptr[j + 1]] {
+            let vj = entries[p].1;
+            for &(i, vi) in &entries[p..end] {
+                if acc[i] == 0.0 {
+                    seen.push(i);
+                }
+                acc[i] += vi * vj;
+                if acc[i] == 0.0 {
+                    acc[i] = f64::MIN_POSITIVE;
+                }
+            }
+        }
+        seen.sort_unstable();
+        let vals = seen.iter().map(|&i| std::mem::take(&mut acc[i])).collect();
+        (std::mem::take(seen), vals)
+    };
+    let workers = threads.max(1).min(width);
+    let chunk = width.div_ceil(workers);
+    let parts: Vec<Vec<(Vec<usize>, Vec<f64>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let column = &column;
+                scope.spawn(move || {
+                    let mut acc = vec![0.0; width];
+                    let mut seen = Vec::new();
+                    (w * chunk..((w + 1) * chunk).min(width))
+                        .map(|j| column(j, &mut acc, &mut seen))
+                        .collect()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut col_ptr = Vec::with_capacity(width + 1);
+    col_ptr.push(0usize);
+    let mut row_idx = Vec::new();
+    let mut values = Vec::new();
+    for (j, (rows, vals)) in parts.into_iter().flatten().enumerate() {
+        if rows.first() != Some(&j) {
+            return None;
+        }
+        row_idx.extend_from_slice(&rows);
+        values.extend(vals);
+        values[col_ptr[j]] -= shift;
+        col_ptr.push(row_idx.len());
+    }
+    let analysis =
+        crate::schur_factor::SparseAnalysis::from_lower_csc(width, col_ptr, row_idx).ok()?;
+
+    if crate::prof::on() {
+        eprintln!(
+            "HF_RANK sparse gram dropped {dropped} of {} columns (> {dense_min} rows), nnz {} nnz(L) {} flops {:.2e}",
+            columns.len(),
+            analysis.nnz_a(),
+            analysis.nnz_l(),
+            analysis.factor_flops()
+        );
+    }
+    let mut solver = crate::schur_factor::SparseSchurSolver::from_analysis(analysis, max_bytes)
+        .ok()?
+        .with_threads(threads)
+        .ok()?;
+    solver.pattern_and_values_mut().2.copy_from_slice(&values);
+    Some(matches!(solver.factorize_checked(threads, 0.0), Ok(Ok(_))))
 }
 
 /// Lower triangle of `G = E E'` over the component's columns (the Cholesky
@@ -470,5 +639,102 @@ mod tests {
                 }
             }
         }
+    }
+    /// The sparse test accepts a well-conditioned component with dense
+    /// columns, keeps a dense column that alone covers a row, and never
+    /// accepts nearly dependent rows that the dense test rejects.
+    #[test]
+    fn sparse_gram_test_is_sufficient() {
+        let (rows, ncols) = (300usize, 3000usize);
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut columns_rows: Vec<Vec<(usize, f64)>> = Vec::new();
+        for c in 0..ncols {
+            // Row 299 appears only in the dense columns.
+            let len = if c % 600 == 0 {
+                250
+            } else {
+                1 + (next() % 12) as usize
+            };
+            let span = if c % 600 == 0 { rows } else { rows - 1 };
+            let mut rs: Vec<usize> = (0..len).map(|_| (next() % span as u64) as usize).collect();
+            if c % 600 == 0 {
+                rs.push(rows - 1);
+            }
+            rs.sort_unstable();
+            rs.dedup();
+            columns_rows.push(
+                rs.into_iter()
+                    .map(|r| (r, (next() % 2001) as f64 / 1000.0 - 1.0))
+                    .filter(|&(_, v)| v != 0.0)
+                    .collect(),
+            );
+        }
+        let build = |cols: &[Vec<(usize, f64)>]| {
+            let (mut colptr, mut rowval, mut nzval) = (vec![0], Vec::new(), Vec::new());
+            for col in cols {
+                for &(r, v) in col {
+                    rowval.push(r);
+                    nzval.push(v);
+                }
+                colptr.push(rowval.len());
+            }
+            CscMatrix {
+                m: rows,
+                n: cols.len(),
+                colptr,
+                rowval,
+                nzval,
+            }
+        };
+        let terms: Vec<Coefficient> = (0..ncols)
+            .map(|column| Coefficient {
+                row: 0,
+                column,
+                value: 1.0,
+            })
+            .collect();
+        let columns: Vec<&[Coefficient]> = terms.chunks(1).collect();
+        let local_row: Vec<usize> = (0..rows).collect();
+        let a = build(&columns_rows);
+        assert_eq!(
+            sparse_gram_ok(&a, &columns, &local_row, rows, rows, 1e-8, usize::MAX, 4),
+            Some(true)
+        );
+        // Make row 7 equal to row 3 up to 1e-9: both tests must reject it.
+        let mut near = columns_rows.clone();
+        for col in &mut near {
+            col.retain(|&(r, _)| r != 7);
+            if let Some(&(_, v)) = col.iter().find(|&&(r, _)| r == 3) {
+                col.push((7, v * (1.0 + 1e-9)));
+                col.sort_unstable_by_key(|e| e.0);
+            }
+        }
+        let a = build(&near);
+        let reduction = EqualityReduction {
+            kept_rows: (0..rows).collect(),
+            zero_rows: rows,
+            a,
+            b: vec![0.0; rows],
+        };
+        assert!(!reduction.well_conditioned_rows(&columns, &local_row, rows, usize::MAX, 4));
+        assert_ne!(
+            sparse_gram_ok(
+                &reduction.a,
+                &columns,
+                &local_row,
+                rows,
+                rows,
+                1e-8,
+                usize::MAX,
+                4
+            ),
+            Some(true)
+        );
     }
 }

@@ -23,7 +23,6 @@ pub mod schur;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -80,10 +79,28 @@ impl SparseCoo {
         if sorted {
             return Ok(());
         }
-        let mut coordinates = HashSet::with_capacity(self.row.len());
+        // Bucket rows by column, then mark rows seen in the current column.
+        let mut ptr = vec![0usize; self.shape[1] + 1];
+        for &col in &self.col {
+            ptr[col + 1] += 1;
+        }
+        for j in 0..self.shape[1] {
+            ptr[j + 1] += ptr[j];
+        }
+        let mut next = ptr.clone();
+        let mut rows = vec![0usize; self.row.len()];
         for (&row, &col) in self.row.iter().zip(&self.col) {
-            if !coordinates.insert((row, col)) {
-                return Err(Error::new("duplicate COO coordinate"));
+            rows[next[col]] = row;
+            next[col] += 1;
+        }
+        drop(next);
+        let mut seen = vec![usize::MAX; self.shape[0]];
+        for (col, w) in ptr.windows(2).enumerate() {
+            for &row in &rows[w[0]..w[1]] {
+                if seen[row] == col {
+                    return Err(Error::new("duplicate COO coordinate"));
+                }
+                seen[row] = col;
             }
         }
         Ok(())

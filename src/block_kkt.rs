@@ -265,22 +265,30 @@ impl Compressed {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn eligible(a: &CscMatrix, b: &[f64], cones: &[ConeSpec]) -> bool {
-    Layout::new(a, cones).is_ok_and(|l| b.len() == a.m && b[l.eq..].iter().all(|&v| v == 0.))
+    eligible_terms(a, b, cones).is_some()
+}
+
+/// `None` for an ineligible model; otherwise the overlapping equality terms
+/// of [`layout_terms`], from one layout pass.
+pub(crate) fn eligible_terms(
+    a: &CscMatrix,
+    b: &[f64],
+    cones: &[ConeSpec],
+) -> Option<Option<Vec<Coefficient>>> {
+    let layout = Layout::new(a, cones).ok()?;
+    (b.len() == a.m && b[layout.eq..].iter().all(|&v| v == 0.)).then(|| layout_terms(&layout))
 }
 
 /// Column-ordered equality terms of an eligible layout whose rows share
 /// coordinates, for equality rank reduction. `None` for disjoint supports.
-pub(crate) fn overlapping_equality_terms(
-    a: &CscMatrix,
-    cones: &[ConeSpec],
-) -> Result<Option<Vec<Coefficient>>> {
-    let layout = Layout::new(a, cones)?;
+fn layout_terms(layout: &Layout) -> Option<Vec<Coefficient>> {
     if !layout.overlapping {
-        return Ok(None);
+        return None;
     }
     let f = &layout.f_csc;
-    Ok(Some(
+    Some(
         (0..layout.n)
             .flat_map(|column| {
                 (f.ptr[column]..f.ptr[column + 1]).map(move |t| Coefficient {
@@ -290,7 +298,7 @@ pub(crate) fn overlapping_equality_terms(
                 })
             })
             .collect(),
-    ))
+    )
 }
 
 pub(crate) enum SchurStorage {

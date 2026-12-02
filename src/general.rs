@@ -176,23 +176,44 @@ impl EqualityReduction {
                 rows[r].push((c, v));
             }
         }
-        let mut seen = std::collections::HashSet::new();
-        let mut kept_rows = Vec::new();
-        for (r, row) in rows.iter_mut().enumerate() {
+        for row in &mut rows {
             row.sort_unstable_by_key(|entry| entry.0);
-            if row.is_empty() && p.b[r] == 0.0 {
-                continue;
-            }
+        }
+        // Rows are compared by exact sign-normalized content; a 64-bit hash
+        // only groups candidates.
+        let normalized = |r: usize| {
+            let row = &rows[r];
             let leading = row.first().map_or(p.b[r], |entry| entry.1);
             let sign = if leading < 0.0 { -1.0 } else { 1.0 };
             // Normalize signed zeros only. Every nonzero coefficient retains its
             // exact magnitude; opposite rows differ solely by sign.
-            let bits = |v: f64| if v == 0.0 { 0 } else { (sign * v).to_bits() };
-            let key = (
-                row.iter().map(|&(c, v)| (c, bits(v))).collect::<Vec<_>>(),
+            let bits = move |v: f64| if v == 0.0 { 0 } else { (sign * v).to_bits() };
+            (
+                row.iter().map(move |&(c, v)| (c as u64, bits(v))),
                 bits(p.b[r]),
-            );
-            if seen.insert(key) {
+            )
+        };
+        let mut groups: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut kept_rows = Vec::new();
+        for r in 0..rows.len() {
+            if rows[r].is_empty() && p.b[r] == 0.0 {
+                continue;
+            }
+            let (entries, rhs) = normalized(r);
+            let mut hash = rhs ^ 0x9e37_79b9_7f4a_7c15;
+            for (c, v) in entries {
+                hash = (hash.rotate_left(5) ^ c).wrapping_mul(0x5851_f42d_4c95_7f2d);
+                hash = (hash.rotate_left(5) ^ v).wrapping_mul(0x5851_f42d_4c95_7f2d);
+            }
+            let group = groups.entry(hash).or_default();
+            let duplicate = group.iter().any(|&q| {
+                let (a, ra) = normalized(q);
+                let (b, rb) = normalized(r);
+                ra == rb && rows[q].len() == rows[r].len() && a.eq(b)
+            });
+            if !duplicate {
+                group.push(r);
                 kept_rows.push(r);
             }
         }
@@ -337,9 +358,13 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
     }
     let mut real_schur_fallback = None;
     let mut unsuccessful = None;
-    if settings.block_schur && crate::block_kkt::eligible(&reduction.a, &reduction.b, &cones) {
+    if let Some(terms) = settings
+        .block_schur
+        .then(|| crate::block_kkt::eligible_terms(&reduction.a, &reduction.b, &cones))
+        .flatten()
+    {
         crate::prof::mark("rank_start");
-        let __rank = run.real_schur_rank(&reduction, &cones, cfg.time_limit);
+        let __rank = run.real_schur_rank(&reduction, terms, cfg.time_limit);
         crate::prof::mark("rank_done");
         match __rank {
             Ok((overlapping, ranked)) => {
@@ -500,18 +525,10 @@ impl SolveRun<'_> {
     fn real_schur_rank(
         &mut self,
         reduction: &EqualityReduction,
-        cones: &[ConeSpec],
+        terms: Option<Vec<crate::hermitian_kkt::Coefficient>>,
         seconds: f64,
     ) -> Result<(bool, Option<EqualityReduction>)> {
-        let __t = Instant::now();
-        let __terms = crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)?;
-        if crate::prof::on() {
-            eprintln!(
-                "HF_PROF rank overlap_terms {:.3}s",
-                __t.elapsed().as_secs_f64()
-            );
-        }
-        match __terms {
+        match terms {
             None => Ok((false, None)),
             Some(terms) => {
                 self.charge_elapsed = true;
@@ -896,7 +913,9 @@ impl SolveRun<'_> {
         let mut points = CandidatePoints::default();
         let mut best = f64::INFINITY;
         let mut stalled = 0;
+        let mut previous: Option<[f64; 6]> = None;
         solver.solve_with_candidate_probe(|raw: &IpmSolution, early_probe: bool| {
+            let mut at_floor = false;
             if !early_probe && (early_only || (raw.status == IpmStatus::Solved && !check_points)) {
                 return CandidateCheck::Accept;
             }
@@ -929,6 +948,9 @@ impl SolveRun<'_> {
                         )
                     });
                     let error = solution_max_error(&out);
+                    let errors = original_point_errors(&out);
+                    at_floor = worst_error_stalled(errors, previous);
+                    previous = errors;
                     if backend == KktBackend::RealSchur && raw.status == IpmStatus::Solved
                         && error < points.best_rejected.as_ref().map_or(f64::INFINITY, solution_max_error)
                     {
@@ -945,6 +967,9 @@ impl SolveRun<'_> {
             // certificate. The structured path can hand off if it stalls.
             if !check_points {
                 return CandidateCheck::Continue;
+            }
+            if at_floor {
+                return CandidateCheck::InsufficientProgress;
             }
             if error < 0.99 * best {
                 best = error;
@@ -1159,6 +1184,21 @@ fn original_point_errors(out: &GeneralSolution) -> Option<[f64; 6]> {
         out.primal_cone_violation?,
         out.dual_cone_violation?,
     ])
+}
+
+/// Whether the largest original-data error of a rejected candidate failed to
+/// improve by 1% on the previous rejected candidate. The structured solve
+/// then stops: on pw_P3_n the primal affine error sat at about 5e-7 from one
+/// candidate to the next (the accuracy floor of the linear solves) and the
+/// further iteration only made it worse.
+fn worst_error_stalled(errors: Option<[f64; 6]>, previous: Option<[f64; 6]>) -> bool {
+    let (Some(errors), Some(previous)) = (errors, previous) else {
+        return false;
+    };
+    let worst = (0..errors.len())
+        .max_by(|&i, &j| errors[i].total_cmp(&errors[j]))
+        .unwrap_or(0);
+    errors[worst].is_finite() && errors[worst] >= 0.99 * previous[worst]
 }
 
 fn solution_max_error(out: &GeneralSolution) -> f64 {
