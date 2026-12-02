@@ -1155,7 +1155,8 @@ impl SchurBackend for BlockKktBackend {
 
     fn apply_scaling(&mut self, x: &[f64], out: &mut [f64]) -> Result<()> {
         let __g = crate::prof::Guard(crate::prof::APPLY, std::time::Instant::now());
-        self.scaling.apply_with_threads(x, out, self.threads)
+        let pool = self.layout.pool(self.threads);
+        self.scaling.apply_pooled(x, out, self.threads, pool)
     }
 
     fn solver_info(&self) -> LinearSolverInfo {

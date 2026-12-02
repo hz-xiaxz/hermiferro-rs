@@ -8,12 +8,82 @@ pub struct PsdBlockDiagonal {
     blocks: Vec<Matrix>,
     work: Vec<CongruenceWork>,
     offsets: Vec<usize>,
+    /// 1x1 blocks: their coordinate and value, kept in step with `blocks`,
+    /// so `apply` reads them from two flat arrays (pw_P3_n has 80k of them;
+    /// reaching each through its own `Matrix` cost about 50 ns).
+    scalar_at: Vec<usize>,
+    scalar_g: Vec<f64>,
+    /// Position of each block in `scalar_at`, or `usize::MAX`.
+    scalar_slot: Vec<usize>,
+    /// Blocks of side 2 or more.
+    dense: Vec<usize>,
 }
 
 struct CongruenceWork {
     x: Matrix,
     gx: Matrix,
     gxg: Matrix,
+}
+
+/// `G X G` for one block, from and to its packed (scaled lower triangle) slice.
+fn apply_block(
+    g: &Matrix,
+    work: &mut CongruenceWork,
+    input: &[f64],
+    output: &mut [f64],
+    threads: usize,
+) -> Result<()> {
+    let n = g.nrows();
+    let CongruenceWork { x, gx, gxg } = work;
+    let mut k = 0;
+    for j in 0..n {
+        for i in 0..=j {
+            let v = input[k]
+                / if i == j {
+                    1.0
+                } else {
+                    std::f64::consts::SQRT_2
+                };
+            x[(i, j)] = v;
+            x[(j, i)] = v;
+            k += 1;
+        }
+    }
+    crate::parallel::with_psd_par(threads, n, |mut par| {
+        colmat::linalg::matmul::matmul(
+            gx.as_mut(),
+            colmat::Accum::Replace,
+            g.as_ref(),
+            x.as_ref(),
+            1.0,
+            par.reborrow(),
+        );
+        colmat::linalg::matmul::matmul(
+            gxg.as_mut(),
+            colmat::Accum::Replace,
+            gx.as_ref(),
+            g.as_ref(),
+            1.0,
+            par,
+        );
+    });
+    crate::linalg::check_finite(gxg)?;
+    k = 0;
+    for j in 0..n {
+        for i in 0..=j {
+            // Average the two triangles, as NT congruences do, to remove roundoff asymmetry.
+            output[k] = if i == j {
+                gxg[(i, j)]
+            } else {
+                (0.5 * gxg[(i, j)] + 0.5 * gxg[(j, i)]) * std::f64::consts::SQRT_2
+            };
+            if !output[k].is_finite() {
+                return Err(Error::new("PSD operator output overflow"));
+            }
+            k += 1;
+        }
+    }
+    Ok(())
 }
 
 impl CongruenceWork {
@@ -46,10 +116,26 @@ impl PsdBlockDiagonal {
             // `apply` handles 1x1 blocks without the workspace.
             work.push(CongruenceWork::new(if n == 1 { 0 } else { n }));
         }
+        let mut scalar_at = Vec::new();
+        let mut scalar_slot = vec![usize::MAX; sides.len()];
+        let mut dense = Vec::new();
+        for (b, &n) in sides.iter().enumerate() {
+            if n == 1 {
+                scalar_slot[b] = scalar_at.len();
+                scalar_at.push(offsets[b]);
+            } else {
+                dense.push(b);
+            }
+        }
+        let scalar_g = vec![1.0; scalar_at.len()];
         Ok(Self {
             blocks,
             work,
             offsets,
+            scalar_at,
+            scalar_g,
+            scalar_slot,
+            dense,
         })
     }
 
@@ -82,6 +168,9 @@ impl PsdBlockDiagonal {
                 block[(i, j)] = values[i + j * n];
             }
         }
+        if n == 1 {
+            self.scalar_g[self.scalar_slot[index]] = values[0];
+        }
         Ok(())
     }
 
@@ -96,74 +185,177 @@ impl PsdBlockDiagonal {
         output: &mut [f64],
         threads: usize,
     ) -> Result<()> {
+        self.apply_pooled(input, output, threads, None)
+    }
+
+    /// [`Self::apply`] with up to `threads` threads for wide blocks' products
+    /// and, given a pool, contiguous groups of blocks below side 128 (whose
+    /// products are sequential anyway) on the pool's workers.
+    pub(crate) fn apply_pooled(
+        &mut self,
+        input: &[f64],
+        output: &mut [f64],
+        threads: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<()> {
         let width = *self.offsets.last().unwrap();
         if input.len() != width || output.len() != width {
             return Err(Error::new("PSD operator dimension mismatch"));
         }
         crate::finite(input, "PSD operator input")?;
-        for (b, (g, work)) in self.blocks.iter().zip(&mut self.work).enumerate() {
-            let CongruenceWork { x, gx, gxg } = work;
-            let n = g.nrows();
+        for (&k, &gv) in self.scalar_at.iter().zip(&self.scalar_g) {
+            // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1 matmuls.
+            let v = (gv * input[k]) * gv;
+            if !v.is_finite() {
+                return Err(Error::new("PSD operator output overflow"));
+            }
+            output[k] = v;
+        }
+        let groups = match pool {
+            Some(pool) if self.dense.iter().all(|&b| self.blocks[b].nrows() < 128) => {
+                let groups = crate::parallel::block_groups(
+                    self.dense.iter().map(|&b| {
+                        let n = self.blocks[b].nrows();
+                        2 * n * n * n + 64 * n * n
+                    }),
+                    pool.current_num_threads(),
+                );
+                (!groups.is_empty()).then_some((pool, groups))
+            }
+            _ => None,
+        };
+        let Some((pool, groups)) = groups else {
+            for &b in &self.dense {
+                let range = self.offsets[b]..self.offsets[b + 1];
+                apply_block(
+                    &self.blocks[b],
+                    &mut self.work[b],
+                    &input[range.clone()],
+                    &mut output[range],
+                    threads,
+                )?;
+            }
+            return Ok(());
+        };
+        // Group g owns the blocks from its first dense block up to the next
+        // group's first one, so the output and workspace split at block bounds.
+        let mut bounds = vec![0];
+        let mut first = 0;
+        for &len in &groups[..groups.len() - 1] {
+            first += len;
+            bounds.push(self.dense[first]);
+        }
+        bounds.push(self.blocks.len());
+        let offsets = &self.offsets;
+        let blocks = &self.blocks;
+        let dense = &self.dense;
+        let mut results = vec![Ok(()); groups.len()];
+        pool.scope(|scope| {
+            let mut work = &mut self.work[..];
+            let mut out = &mut output[..];
+            let mut slots = &mut results[..];
+            let mut dense_start = 0;
+            for (g, &len) in groups.iter().enumerate() {
+                let (lo, hi) = (bounds[g], bounds[g + 1]);
+                let (w, rest) = work.split_at_mut(hi - lo);
+                work = rest;
+                let (o, rest) = out.split_at_mut(offsets[hi] - offsets[lo]);
+                out = rest;
+                let (slot, rest) = slots.split_at_mut(1);
+                slots = rest;
+                let mine = &dense[dense_start..dense_start + len];
+                dense_start += len;
+                scope.spawn(move |_| {
+                    slot[0] = mine.iter().try_for_each(|&b| {
+                        let range = offsets[b] - offsets[lo]..offsets[b + 1] - offsets[lo];
+                        apply_block(
+                            &blocks[b],
+                            &mut w[b - lo],
+                            &input[offsets[b]..offsets[b + 1]],
+                            &mut o[range],
+                            1,
+                        )
+                    });
+                });
+            }
+        });
+        results.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The flat 1x1 path and the dense blocks, serial and on a pool, match
+    /// each block applied on its own, after the blocks are replaced.
+    #[test]
+    fn apply_matches_blocks_applied_one_at_a_time() {
+        let sides: Vec<usize> = (0..400)
+            .map(|i| match i % 50 {
+                0 => 40,
+                7 => 23,
+                13 => 2,
+                _ => 1,
+            })
+            .collect();
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 2001) as f64 / 1000.0 - 1.0
+        };
+        let mut op = PsdBlockDiagonal::identity(&sides).unwrap();
+        let mut values = Vec::new();
+        for (b, &n) in sides.iter().enumerate() {
+            let mut g = vec![0.0; n * n];
+            for j in 0..n {
+                for i in 0..=j {
+                    let v = next() + if i == j { n as f64 } else { 0.0 };
+                    g[i + j * n] = v;
+                    g[j + i * n] = v;
+                }
+            }
+            op.set_block_column_major(b, &g).unwrap();
+            values.push(g);
+        }
+        let width = *op.offsets.last().unwrap();
+        let input: Vec<f64> = (0..width).map(|_| next()).collect();
+        let mut out = vec![0.0; width];
+        op.apply_with_threads(&input, &mut out, 4).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(5)
+            .build()
+            .unwrap();
+        let mut pooled = vec![0.0; width];
+        op.apply_pooled(&input, &mut pooled, 5, Some(&pool))
+            .unwrap();
+        assert!(
+            out.iter()
+                .zip(&pooled)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        for (b, &n) in sides.iter().enumerate() {
+            let mut one = PsdBlockDiagonal::identity(&[n]).unwrap();
+            one.set_block_column_major(0, &values[b]).unwrap();
+            let range = op.offsets[b]..op.offsets[b + 1];
+            let mut expected = vec![0.0; range.len()];
+            one.apply(&input[range.clone()], &mut expected).unwrap();
+            assert!(
+                out[range]
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, e)| a.to_bits() == e.to_bits()),
+                "block {b}"
+            );
             if n == 1 {
-                // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1 matmuls.
-                let k = self.offsets[b];
-                let gv = g[(0, 0)];
-                let v = (gv * input[k]) * gv;
-                if !v.is_finite() {
-                    return Err(Error::new("PSD operator output overflow"));
-                }
-                output[k] = v;
-                continue;
-            }
-            let mut k = self.offsets[b];
-            for j in 0..n {
-                for i in 0..=j {
-                    let v = input[k]
-                        / if i == j {
-                            1.0
-                        } else {
-                            std::f64::consts::SQRT_2
-                        };
-                    x[(i, j)] = v;
-                    x[(j, i)] = v;
-                    k += 1;
-                }
-            }
-            crate::parallel::with_psd_par(threads, n, |mut par| {
-                colmat::linalg::matmul::matmul(
-                    gx.as_mut(),
-                    colmat::Accum::Replace,
-                    g.as_ref(),
-                    x.as_ref(),
-                    1.0,
-                    par.reborrow(),
+                let g = values[b][0];
+                assert_eq!(
+                    expected[0].to_bits(),
+                    ((g * input[op.offsets[b]]) * g).to_bits()
                 );
-                colmat::linalg::matmul::matmul(
-                    gxg.as_mut(),
-                    colmat::Accum::Replace,
-                    gx.as_ref(),
-                    g.as_ref(),
-                    1.0,
-                    par,
-                );
-            });
-            crate::linalg::check_finite(gxg)?;
-            k = self.offsets[b];
-            for j in 0..n {
-                for i in 0..=j {
-                    // Average the two triangles, as NT congruences do, to remove roundoff asymmetry.
-                    output[k] = if i == j {
-                        gxg[(i, j)]
-                    } else {
-                        (0.5 * gxg[(i, j)] + 0.5 * gxg[(j, i)]) * std::f64::consts::SQRT_2
-                    };
-                    if !output[k].is_finite() {
-                        return Err(Error::new("PSD operator output overflow"));
-                    }
-                    k += 1;
-                }
             }
         }
-        Ok(())
     }
 }
