@@ -704,7 +704,14 @@ impl SolveRun<'_> {
                 )
             }
             KktBackend::RealSchur => {
-                let ir_tol = (1e-3 * optimizer_tolerance).max(1e-15);
+                // Refine each KKT solve to the IPM's own (internal) tolerance, not
+                // 1e-3 of it. Tighter refinement only spends Schur solves: on
+                // pw_P3_n / pw_P2_n / pj_P2 it took 419 / 449 / 279 Schur solves
+                // against 220 / 325 / 216, for the same iterations (one fewer on
+                // the P2 problems). The objective error against HF's
+                // tight-tolerance limit stayed the same on pw_P3_n and pw_P2_n
+                // and went from 3.5e-7 to 9.8e-7 on pj_P2.
+                let ir_tol = optimizer_tolerance;
                 let mut schur_cfg = cfg;
                 block_schur_steps(&mut schur_cfg);
                 // Local prototype override (not for upstream).
@@ -712,10 +719,8 @@ impl SolveRun<'_> {
                     schur_cfg.max_centrality_correctors = n;
                 }
                 schur_cfg.candidate_check_tol = Some(self.requested_tolerance);
-                schur_cfg.iterative_refinement_abstol =
-                    schur_cfg.iterative_refinement_abstol.min(ir_tol);
-                schur_cfg.iterative_refinement_reltol =
-                    schur_cfg.iterative_refinement_reltol.min(ir_tol);
+                schur_cfg.iterative_refinement_abstol = ir_tol;
+                schur_cfg.iterative_refinement_reltol = ir_tol;
                 schur_cfg.iterative_refinement_stop_ratio = 2.0;
                 IpmSolver::new_with_kkt_solver(
                     &p.c,
