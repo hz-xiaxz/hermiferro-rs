@@ -376,7 +376,7 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
                     // and has not done better on these models; keep the point.
                     Ok(mut out) if almost_on_original(&out, &cfg) => {
                         out.diagnostics.push(format!(
-                            "Skipped generic QDLDL fallback: the block-Schur point ({}) meets the reduced tolerances on the original data",
+                            "Skipped generic QDLDL fallback: the block-Schur point ({}) is within min(1e3 * tolerance, reduced tolerance) on the original data",
                             out.status
                         ));
                         out.status = "almost_solved".into();
@@ -433,20 +433,24 @@ fn real_schur_broke_down(out: &GeneralSolution) -> bool {
     )
 }
 
-/// A broken-down point whose original-data errors all meet the IPM's reduced
-/// ("almost") tolerances: feasibility within `reduced_tol_feas`, gap within
-/// `reduced_tol_gap_rel`, complementarity within `reduced_tol_gap_rel` and no
-/// cone violation beyond `reduced_tol_feas`.
+/// A broken-down point whose original-data errors are all within
+/// `min(1e3 * requested tolerance, reduced tolerance)`: feasibility and cone
+/// violation against `reduced_tol_feas`, gap and complementarity against
+/// `reduced_tol_gap_rel` (1e-5 at the default 1e-8 request). Such a point has
+/// stopped short of the requested accuracy rather than broken down.
 fn almost_on_original(out: &GeneralSolution, cfg: &IpmSettings) -> bool {
+    let cap = 1e3 * out.requested_tolerance;
+    let feas = cfg.reduced_tol_feas.min(cap);
+    let gap = cfg.reduced_tol_gap_rel.min(cap);
     out.solution_kind == "point"
         && original_point_errors(out).is_some_and(|[p, d, g, c, pc, dc]| {
             [p, d, g, c, pc, dc].iter().all(|v| v.is_finite())
-                && p <= cfg.reduced_tol_feas
-                && d <= cfg.reduced_tol_feas
-                && g <= cfg.reduced_tol_gap_rel
-                && c <= cfg.reduced_tol_gap_rel
-                && pc <= cfg.reduced_tol_feas
-                && dc <= cfg.reduced_tol_feas
+                && p <= feas
+                && d <= feas
+                && g <= gap
+                && c <= gap
+                && pc <= feas
+                && dc <= feas
         })
 }
 
