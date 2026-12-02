@@ -77,6 +77,7 @@ pub fn flush(iter: u32) {
         s.push(' ');
         s.push_str(&fmt(i, v));
     }
+    s.push_str(&heap_report());
     eprintln!("{s}");
 }
 pub fn summary() {
@@ -101,9 +102,76 @@ pub fn start() {
 pub fn mark(label: &str) {
     if on() {
         eprintln!(
-            "HF_PROF mark {label} t={:.3}",
-            T0.get_or_init(Instant::now).elapsed().as_secs_f64()
+            "HF_PROF mark {label} t={:.3}{}",
+            T0.get_or_init(Instant::now).elapsed().as_secs_f64(),
+            heap_report()
         );
+    }
+}
+
+/// Live heap bytes and the peak since the last report, kept by the `memtrack`
+/// global allocator (diagnostics only; zero without the feature).
+pub static HEAP_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static HEAP_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// ` heap=.. heap_peak=.. rss=..` in MiB with `memtrack`, else empty.
+fn heap_report() -> String {
+    if !cfg!(feature = "memtrack") {
+        return String::new();
+    }
+    let live = HEAP_LIVE.load(Ordering::Relaxed);
+    let peak = HEAP_PEAK.swap(live, Ordering::Relaxed).max(live);
+    let rss = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+        .map_or(0, |pages| pages * 4096);
+    const M: usize = 1 << 20;
+    format!(" heap={} heap_peak={} rss={}", live / M, peak / M, rss / M)
+}
+
+/// Counting wrapper around the system allocator (`--features memtrack`).
+#[cfg(feature = "memtrack")]
+pub struct TrackingAlloc;
+
+#[cfg(feature = "memtrack")]
+impl TrackingAlloc {
+    fn grow(n: usize) {
+        let live = HEAP_LIVE.fetch_add(n, Ordering::Relaxed) + n;
+        HEAP_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "memtrack")]
+// SAFETY: forwards every call to `System` unchanged; only counts sizes.
+unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            Self::grow(layout.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            Self::grow(layout.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) };
+        HEAP_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        let p = unsafe { std::alloc::System.realloc(ptr, layout, new) };
+        if !p.is_null() {
+            if new >= layout.size() {
+                Self::grow(new - layout.size());
+            } else {
+                HEAP_LIVE.fetch_sub(layout.size() - new, Ordering::Relaxed);
+            }
+        }
+        p
     }
 }
 

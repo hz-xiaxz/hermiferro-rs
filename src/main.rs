@@ -143,6 +143,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "memtrack")]
+#[global_allocator]
+static TRACK: hermiferro::prof::TrackingAlloc = hermiferro::prof::TrackingAlloc;
+
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

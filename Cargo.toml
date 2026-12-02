@@ -38,6 +38,8 @@ native-lapack = []
 ffi = []
 # mimalloc as the global allocator of the `hermiferro` binary (memory A/B).
 mimalloc = ["dep:mimalloc"]
+# Counting global allocator: HF_PROF marks and iterations report heap and RSS.
+memtrack = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
