@@ -195,25 +195,113 @@ impl CscMatrix {
         }
     }
 
-    /// Left-right diagonal scaling in place: `A <- diag(l) * A * diag(r)`.
-    pub(crate) fn lrscale(&mut self, l: &[f64], r: &[f64]) {
-        debug_assert_eq!(l.len(), self.m);
-        debug_assert_eq!(r.len(), self.n);
-        for (j, &rj) in r.iter().enumerate() {
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                self.nzval[k] *= l[self.rowval[k]] * rj;
+    /// Column ranges holding about equal numbers of stored entries, one per
+    /// worker; a single range below `PAR_MIN_NNZ` entries.
+    fn column_ranges(&self, threads: usize) -> Vec<(usize, usize)> {
+        const PAR_MIN_NNZ: usize = 1 << 18;
+        let nnz = self.colptr[self.n];
+        let workers = if nnz < PAR_MIN_NNZ { 1 } else { threads.max(1) };
+        let mut ranges = Vec::with_capacity(workers);
+        let mut start = 0;
+        for w in 1..=workers {
+            let end = if w == workers {
+                self.n
+            } else {
+                self.colptr
+                    .partition_point(|&p| p < nnz * w / workers)
+                    .clamp(start, self.n)
+            };
+            if end > start {
+                ranges.push((start, end));
+            }
+            start = end;
+        }
+        ranges
+    }
+
+    /// [`Self::col_norms`] and [`Self::row_norms`] on up to `threads` threads
+    /// (maxima, so the result does not depend on the split).
+    pub(crate) fn col_row_norms_threaded(
+        &self,
+        cols: &mut [f64],
+        rows: &mut [f64],
+        threads: usize,
+    ) {
+        let ranges = self.column_ranges(threads);
+        if ranges.len() <= 1 {
+            self.col_norms(cols);
+            self.row_norms(rows);
+            return;
+        }
+        let m = self.m;
+        let locals: Vec<Vec<f64>> = std::thread::scope(|scope| {
+            let mut rest = &mut cols[..];
+            let mut handles = Vec::with_capacity(ranges.len());
+            for &(start, end) in &ranges {
+                let (head, tail) = rest.split_at_mut(end - start);
+                rest = tail;
+                handles.push(scope.spawn(move || {
+                    let mut local = vec![0.0f64; m];
+                    for (j, slot) in (start..end).zip(head.iter_mut()) {
+                        let mut mx = 0.0_f64;
+                        for k in self.colptr[j]..self.colptr[j + 1] {
+                            let a = self.nzval[k].abs();
+                            mx = mx.max(a);
+                            let r = self.rowval[k];
+                            if a > local[r] {
+                                local[r] = a;
+                            }
+                        }
+                        *slot = mx;
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        rows.fill(0.0);
+        for local in &locals {
+            for (o, &v) in rows.iter_mut().zip(local) {
+                if v > *o {
+                    *o = v;
+                }
             }
         }
     }
 
-    /// Left diagonal scaling in place: `A <- diag(l) * A`.
-    pub(crate) fn lscale(&mut self, l: &[f64]) {
+    /// `A <- diag(l) * A * diag(r)`, or `diag(l) * A` without `r`, on up to
+    /// `threads` threads; each entry gets the same products as one thread.
+    pub(crate) fn lrscale_threaded(&mut self, l: &[f64], r: Option<&[f64]>, threads: usize) {
         debug_assert_eq!(l.len(), self.m);
-        for j in 0..self.n {
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                self.nzval[k] *= l[self.rowval[k]];
+        debug_assert!(r.is_none_or(|r| r.len() == self.n));
+        let ranges = self.column_ranges(threads);
+        let colptr = &self.colptr;
+        let rowval = &self.rowval;
+        let scale = |start: usize, end: usize, vals: &mut [f64]| {
+            let base = colptr[start];
+            for j in start..end {
+                for k in colptr[j]..colptr[j + 1] {
+                    let v = &mut vals[k - base];
+                    match r {
+                        Some(r) => *v *= l[rowval[k]] * r[j],
+                        None => *v *= l[rowval[k]],
+                    }
+                }
             }
+        };
+        if ranges.len() <= 1 {
+            scale(0, self.n, &mut self.nzval);
+            return;
         }
+        std::thread::scope(|scope| {
+            let mut rest = &mut self.nzval[..];
+            for &(start, end) in &ranges {
+                let (head, tail) = rest.split_at_mut(colptr[end] - colptr[start]);
+                rest = tail;
+                let scale = &scale;
+                scope.spawn(move || scale(start, end, head));
+            }
+        });
     }
 
     /// Infinity norm of each column (`out[j] = max_i |A_ij|`).
@@ -240,6 +328,70 @@ impl CscMatrix {
                     out[r] = a;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The threaded equilibration passes match one thread bitwise.
+    #[test]
+    fn threaded_norms_and_scaling_match_serial() {
+        let (m, n) = (3000usize, 2500usize);
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for j in 0..n {
+            let len = 1 + (next() % 250) as usize;
+            for _ in 0..len {
+                rows.push((next() % m as u64) as usize);
+                cols.push(j);
+                vals.push((next() % 20001) as f64 / 1000.0 - 10.0);
+            }
+        }
+        let a = CscMatrix::new_from_triplets(m, n, rows, cols, vals);
+        assert!(a.nnz() >= 1 << 18);
+        let l: Vec<f64> = (0..m).map(|i| 0.5 + (i % 7) as f64 * 0.3).collect();
+        let r: Vec<f64> = (0..n).map(|j| 0.25 + (j % 5) as f64 * 0.7).collect();
+        let run = |threads: usize| {
+            let mut a = a.clone();
+            let (mut cn, mut rn) = (vec![0.0; n], vec![0.0; m]);
+            a.col_row_norms_threaded(&mut cn, &mut rn, threads);
+            a.lrscale_threaded(&l, Some(&r), threads);
+            a.lrscale_threaded(&l, None, threads);
+            (cn, rn, a.nzval)
+        };
+        let serial = run(1);
+        for threads in [3, 16] {
+            let par = run(threads);
+            assert!(
+                serial
+                    .0
+                    .iter()
+                    .zip(&par.0)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+            assert!(
+                serial
+                    .1
+                    .iter()
+                    .zip(&par.1)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+            assert!(
+                serial
+                    .2
+                    .iter()
+                    .zip(&par.2)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
         }
     }
 }

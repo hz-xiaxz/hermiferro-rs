@@ -131,6 +131,9 @@ pub struct IpmSettings {
     pub max_centrality_correctors: u32,
     /// Step-length increase each Gondzio centrality corrector targets.
     pub centrality_corrector_step: f64,
+    /// Gondzio's band `(lo, hi)`, as multiples of the target `sigma * mu`,
+    /// outside which a corrector moves a complementarity product.
+    pub centrality_corrector_bounds: (f64, f64),
     pub candidate_check_tol: Option<f64>,
 }
 
@@ -188,6 +191,7 @@ impl Default for IpmSettings {
             input_sparse_dropzeros: false,
             max_centrality_correctors: 0,
             centrality_corrector_step: 0.10,
+            centrality_corrector_bounds: (0.1, 10.0),
             candidate_check_tol: None,
         }
     }
@@ -256,7 +260,19 @@ impl ProblemData {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn equilibrate(&mut self, cones: &CompositeCone, settings: &IpmSettings) {
+        self.equilibrate_threaded(cones, settings, 1);
+    }
+
+    /// Ruiz equilibration; the passes over `A` run on up to `threads` threads
+    /// with the same result as one thread.
+    pub(crate) fn equilibrate_threaded(
+        &mut self,
+        cones: &CompositeCone,
+        settings: &IpmSettings,
+        threads: usize,
+    ) {
         if !settings.equilibrate_enable {
             return;
         }
@@ -269,8 +285,7 @@ impl ProblemData {
         let ework = &mut self.equilibration.einv;
 
         for _ in 0..settings.equilibrate_max_iter {
-            self.a.col_norms(dwork);
-            self.a.row_norms(ework);
+            self.a.col_row_norms_threaded(dwork, ework, threads);
 
             for (dw, &di) in dwork.iter_mut().zip(d.iter()) {
                 let s = if *dw == 0.0 { 1.0 } else { dw.sqrt().recip() };
@@ -281,7 +296,7 @@ impl ProblemData {
                 *ew = s.clamp(scale_min / ei, scale_max / ei);
             }
 
-            self.a.lrscale(ework, dwork);
+            self.a.lrscale_threaded(ework, Some(dwork), threads);
             hadamard_in_place(&mut self.q, dwork);
             hadamard_in_place(&mut self.b, ework);
             hadamard_in_place(d, dwork);
@@ -289,7 +304,7 @@ impl ProblemData {
         }
 
         if cones.rectify_equilibration(ework, e) {
-            self.a.lscale(ework);
+            self.a.lrscale_threaded(ework, None, threads);
             hadamard_in_place(&mut self.b, ework);
             hadamard_in_place(e, ework);
         }
@@ -1037,7 +1052,7 @@ impl IpmSolver {
         if data.q.len() != data.n || data.b.len() != data.m {
             return Err("incompatible objective or RHS dimensions".to_string());
         }
-        data.equilibrate(&composite, &settings);
+        data.equilibrate_threaded(&composite, &settings, num_threads);
         crate::prof::mark("setup:equilibrate_done");
 
         let solver = build_kkt(&data, &composite, &settings)?;
@@ -1380,8 +1395,8 @@ impl IpmSolver {
             {
                 let gondzio_delta = self.settings.centrality_corrector_step;
                 let target_mu = (sigma * mu).max(1e-12 * mu);
-                let lo = 0.1 * target_mu;
-                let hi = 10.0 * target_mu;
+                let (lo, hi) = self.settings.centrality_corrector_bounds;
+                let (lo, hi) = (lo * target_mu, hi * target_mu);
                 for _ in 0..max_corr {
                     let alpha_trial = (alpha + gondzio_delta).min(1.0);
                     let delta_a = alpha_trial - alpha;

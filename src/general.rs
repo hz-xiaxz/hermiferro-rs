@@ -1055,10 +1055,16 @@ fn status_name(status: IpmStatus) -> &'static str {
 /// 29/46/33 on pw_P2_n / pj_P2 / pw_P3_n (6 took 29/44/35). 16-thread wall
 /// time on an Intel Xeon w9-3595X: pw_P3_n 23.2 -> 15.9 s (with the unsplit endgame),
 /// pw_P2_n -10%, pj_P2 within noise. MOSEK takes 22/27/31 iterations.
+///
+/// Gondzio's band widened from (0.1, 10) to (0.05, 20) sigma * mu took
+/// 32/28/46 -> 32/26/43 iterations on pw_P3_n / pw_P2_n / pj_P2. The
+/// neighbours vary pw_P3_n by up to three iterations: (0.1, 20) 34/26/44,
+/// (0.05, 10) 33/28/45, (0.07, 15) 32/28/45, (0.03, 30) 34/26/46.
 fn block_schur_steps(cfg: &mut IpmSettings) {
     cfg.max_step_fraction = 0.95;
     cfg.max_centrality_correctors = 4;
     cfg.centrality_corrector_step = 0.30;
+    cfg.centrality_corrector_bounds = (0.05, 20.0);
 }
 
 fn check_solution(
