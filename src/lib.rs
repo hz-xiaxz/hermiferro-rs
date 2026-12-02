@@ -158,6 +158,17 @@ fn block_width(block: i64) -> Result<usize> {
     if block > 0 { psd_width(side) } else { Ok(side) }
 }
 
+/// Relative threshold for `CanonicalProblem::drop_rounding_noise` when reading
+/// JSON: 1e-14, or `HF_DROPTOL` (0 disables).
+pub const DEFAULT_READ_DROP_TOLERANCE: f64 = 1e-14;
+
+fn read_drop_tolerance() -> f64 {
+    std::env::var("HF_DROPTOL")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(DEFAULT_READ_DROP_TOLERANCE)
+}
+
 fn sign_valid(sign: i8) -> Result<()> {
     if !matches!(sign, -1 | 1) {
         return Err(Error::new("source_objective_sign must be +1 or -1"));
@@ -214,7 +225,49 @@ impl CanonicalProblem {
             original_document,
         };
         problem.validate()?;
+        let mut problem = problem;
+        let dropped = problem.drop_rounding_noise(read_drop_tolerance());
+        if dropped > 0 && std::env::var_os("HF_PROF").is_some() {
+            eprintln!("HF_PROF read: dropped {dropped} rounding-noise equality coefficients");
+        }
         Ok(problem)
+    }
+
+    /// Remove equality-row coefficients with `|a_ij| < rtol * ||row i||_2`.
+    ///
+    /// Exported problems can carry cancellation residues of about 1e-15
+    /// relative to their row. Each one makes its row touch a whole PSD block,
+    /// which adds a dense clique to the Schur pattern. MOSEK treats such
+    /// entries as zero (`MSK_DPAR_DATA_SYM_MAT_TOL` = 1e-12). Cone rows are left
+    /// untouched. Returns the number of entries removed.
+    pub fn drop_rounding_noise(&mut self, rtol: f64) -> usize {
+        if !(rtol > 0.0) || self.zero_rows == 0 {
+            return 0;
+        }
+        let m = self.zero_rows;
+        let mut norm2 = vec![0.0_f64; m];
+        for (&row, &value) in self.a.row.iter().zip(&self.a.value) {
+            if row < m {
+                norm2[row] += value * value;
+            }
+        }
+        let threshold: Vec<f64> = norm2.iter().map(|&s| rtol * s.sqrt()).collect();
+        let before = self.a.value.len();
+        let mut kept = 0usize;
+        for k in 0..before {
+            let (row, value) = (self.a.row[k], self.a.value[k]);
+            if row < m && value.abs() < threshold[row] {
+                continue;
+            }
+            self.a.row[kept] = row;
+            self.a.col[kept] = self.a.col[k];
+            self.a.value[kept] = value;
+            kept += 1;
+        }
+        self.a.row.truncate(kept);
+        self.a.col.truncate(kept);
+        self.a.value.truncate(kept);
+        before - kept
     }
 
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
@@ -463,5 +516,44 @@ impl BlockPsdEquality {
         let x: Vec<f64> = s.iter().zip(&self.scales).map(|(&s, &d)| s / d).collect();
         finite(&x, "recovered candidate")?;
         Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    fn problem_with_noise() -> CanonicalProblem {
+        // Two equality rows over a 1x1 orthant and a 2x2 PSD block (3 svec coordinates).
+        // Row 0 has a 1e-16 coefficient on a PSD coordinate; row 1 a small but real 1e-9.
+        let json = r#"{"schema_version":1,"format":"nctssos-conic-v1",
+          "source":{"revision":"t","case_id":"t","family":"t","n":4,"mode":"standalone","formulation":"sos"},
+          "source_objective_sign":1,"objective_offset":0.0,"blocks":[-1,2],"zero_rows":2,
+          "A":{"shape":[6,4],"row":[0,0,0,1,1,2,3,4,5],"col":[0,1,3,0,2,0,1,2,3],
+               "value":[1.0,0.5,1e-16,2.0,1e-9,-1.0,-1.0,-1.4142135623730951,-1.0]},
+          "b":[1.0,2.0,0,0,0,0],"c":[1.0,0.0,0.0,0.0]}"#;
+        CanonicalProblem::parse_json(json, false).unwrap()
+    }
+
+    #[test]
+    fn rounding_noise_is_dropped_only_from_equality_rows() {
+        let mut p = problem_with_noise();
+        // parse_json already applied the default tolerance (unless HF_DROPTOL is set).
+        if std::env::var_os("HF_DROPTOL").is_none() {
+            assert_eq!(p.a.value.len(), 8);
+            assert!(!p.a.value.contains(&1e-16));
+            assert!(p.a.value.contains(&1e-9));
+        }
+        assert_eq!(p.drop_rounding_noise(DEFAULT_READ_DROP_TOLERANCE), 0);
+        assert_eq!(p.a.row.iter().filter(|&&r| r >= 2).count(), 4);
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn zero_tolerance_keeps_everything() {
+        let mut p = problem_with_noise();
+        let n = p.a.value.len();
+        assert_eq!(p.drop_rounding_noise(0.0), 0);
+        assert_eq!(p.a.value.len(), n);
     }
 }
