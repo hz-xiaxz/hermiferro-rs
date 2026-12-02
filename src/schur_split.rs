@@ -66,6 +66,11 @@ pub(crate) struct SplitSchur {
     reg_delta: Option<f64>,
     /// Rows pinned so far (kept across refreshes).
     pins_set: Vec<bool>,
+    /// Rows whose pivot came within `pin_ahead` of the pin threshold in the
+    /// last refresh; pinned up front in the next one.
+    pin_next: Vec<bool>,
+    /// `HF_PIN_AHEAD` (1 = off).
+    pin_ahead: f64,
     /// Seconds of the last refresh: factor (all rounds), W, capacitance; rounds.
     pub(crate) timings: [f64; 4],
     /// Relative residual `|M x - b| / |b|` of the scaled split solve on a
@@ -95,6 +100,12 @@ impl SplitSchur {
             uu: vec![0.0; eq],
             pinned: 0,
             pins_set: vec![false; eq],
+            pin_next: vec![false; eq],
+            pin_ahead: std::env::var("HF_PIN_AHEAD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v: &f64| v >= 1.0)
+                .unwrap_or(1.0),
             timings: [0.0; 4],
             probe_residual: 0.0,
             reg_delta: None,
@@ -225,8 +236,9 @@ impl SplitSchur {
         // LLT then only detects new near-zero pivots; those are added to the set
         // and the matrix is factored again (rare after the first refresh).
         let mut fresh: Vec<usize> = (0..eq)
-            .filter(|&j| self.sparse.diag(j) == 0.0 || self.pins_set[j])
+            .filter(|&j| self.sparse.diag(j) == 0.0 || self.pins_set[j] || self.pin_next[j])
             .collect();
+        self.pin_next.fill(false);
         let mut rounds = 0;
         let t_factor = std::time::Instant::now();
         loop {
@@ -253,6 +265,15 @@ impl SplitSchur {
                 return Err(Error::new("split Schur pivots keep breaking down"));
             }
             fresh = detected;
+        }
+        // Pivots close to the threshold will likely fall below it at the next
+        // refresh and force another factorization there: pin them up front.
+        if self.pin_ahead > 1.0 {
+            for p in self.sparse.pivots_at_most(self.pin_eps * self.pin_ahead) {
+                if !self.pins_set[p] {
+                    self.pin_next[p] = true;
+                }
+            }
         }
         self.timings[0] = t_factor.elapsed().as_secs_f64();
         self.timings[3] = rounds as f64;

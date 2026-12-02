@@ -683,7 +683,19 @@ impl SparseSchurSolver {
         if !crate::parallel::all_finite(&self.numeric, threads) {
             return Err(Error::new("sparse Schur Cholesky factor must be finite"));
         }
+        let small = self.pivots_at_most(eps);
+        self.factored = true;
+        Ok(Ok(small))
+    }
+
+    /// Original indices of the pivots with `L_pp^2 <= eps` in the current
+    /// numeric factor.
+    pub(crate) fn pivots_at_most(&self, eps: f64) -> Vec<usize> {
         let cut = eps.sqrt();
+        let to_original = |p: usize| match self.symbolic_llt.perm() {
+            Some(perm) => perm.arrays().0[p],
+            None => p,
+        };
         let mut small = Vec::new();
         match self.symbolic_llt.raw() {
             SymbolicCholeskyRaw::Simplicial(sym) => {
@@ -712,8 +724,7 @@ impl SparseSchurSolver {
                 }
             }
         }
-        self.factored = true;
-        Ok(Ok(small))
+        small
     }
 
     /// Solves for every column of `rhs` (`eq x k`) at once, with a thread team.
