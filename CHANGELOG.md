@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in `drop_tolerance` (`GeneralSettings`, `SolveOptions`, ABI settings, CLI `--drop-tolerance`). Equality coefficients with `|a_ij| < drop_tolerance * ||row i||_2` are left out of the IPM model, so cancellation residues (about 1e-15) no longer make a row touch a whole PSD block and densify the Schur pattern. Points and certificates are still checked against the unmodified `A`. The default `0` keeps every coefficient. `CanonicalProblem::drop_small_equality_coefficients` exposes the same filter.
+
 ## 0.1.2
 
 - Fix premature `validation_failed` termination on `KktBackend::RealSchur` (reproduced on order-3 I3322) by enabling original-data candidate checking (`check_points = true`) on `RealSchur` just like `HermitianSchur` and retaining the lowest-error rejected candidate if an iteration or progress limit is reached.

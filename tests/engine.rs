@@ -32,6 +32,9 @@ fn engine_selection_is_explicit_and_inapplicable_limits_are_rejected() {
             .contains("block_schur_bytes")
     );
     options.block_schur_bytes = None;
+    let parsed: SolveOptions = serde_json::from_str(r#"{"drop_tolerance":1e-14}"#).unwrap();
+    assert_eq!(parsed.drop_tolerance, 1e-14);
+    assert_eq!(engine::solve(&p, &parsed).unwrap()["status"], "solved");
     options.chordal_decomposition = true;
     assert!(
         engine::solve(&p, &options)

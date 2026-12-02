@@ -28,6 +28,8 @@ SOLVE OPTIONS:
   --block-schur-mib N   Dense Schur allocation limit in MiB (default: 512).
   --threads N           CPU thread budget for ipm cone and Schur operations (default: 1).
   --verbose BOOL        Print per-iteration IPM progress to stderr (default: false).
+  --drop-tolerance N    Leave equality coefficients below N times their row norm
+                        out of the IPM model; checks use the input (default: 0).
 
 A returned iteration_limit/time_limit or numerical termination status exits 0;
 inspect the JSON status field.
@@ -86,6 +88,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some("--seconds") => settings.seconds = value.parse()?,
                 Some("--max-iterations") => settings.max_iterations = value.parse()?,
                 Some("--verbose") => settings.verbose = value.parse()?,
+                Some("--drop-tolerance") => settings.drop_tolerance = value.parse()?,
                 Some("--block-schur-mib") => {
                     settings.block_schur_bytes = Some(
                         value

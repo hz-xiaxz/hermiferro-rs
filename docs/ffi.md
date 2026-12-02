@@ -39,6 +39,7 @@ Problem JSON follows [the canonical input format](input-format.md). The engines 
 | `block_schur_bytes` | omitted | Optional Schur matrix byte cap for `ipm` with `block_schur: true` |
 | `num_threads` | `1` | Positive CPU thread budget for Schur, equality QR, and PSD kernels |
 | `verbose` | `false` | Print per-iteration IPM progress table to stderr (`ipm` only) |
+| `drop_tolerance` | `0` | Leave equality coefficients below this fraction of their row's 2-norm out of the IPM model, in `[0, 1)`; checks use the unmodified data |
 
 `{}` selects defaults. Unknown or duplicate fields, wrong types, malformed JSON, and invalid limits return errors. Native BLAS threading is controlled via process environment variables before loading the library. This interface does not supply process isolation, asynchronous cancellation, or an external RSS supervisor.
 

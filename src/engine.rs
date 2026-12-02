@@ -27,6 +27,9 @@ pub struct SolveOptions {
     pub num_threads: usize,
     pub block_schur_bytes: Option<usize>,
     pub verbose: bool,
+    /// Relative threshold below which equality coefficients are left out of
+    /// the IPM model (see `GeneralSettings::drop_tolerance`); 0 disables.
+    pub drop_tolerance: f64,
 }
 
 impl Default for SolveOptions {
@@ -42,6 +45,7 @@ impl Default for SolveOptions {
             num_threads: 1,
             block_schur_bytes: None,
             verbose: false,
+            drop_tolerance: defaults.drop_tolerance,
         }
     }
 }
@@ -67,6 +71,7 @@ fn solve_typed(problem: &CanonicalProblem, options: &SolveOptions) -> Result<Gen
                 num_threads: options.num_threads,
                 block_schur_bytes: options.block_schur_bytes,
                 verbose: options.verbose,
+                drop_tolerance: options.drop_tolerance,
             };
             crate::general::solve(problem, &settings)
         }

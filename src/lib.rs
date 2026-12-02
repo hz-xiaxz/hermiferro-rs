@@ -227,6 +227,59 @@ impl CanonicalProblem {
         Self::from_json_without_document(&input)
     }
 
+    /// Remove equality-row coefficients with `|a_ij| < rtol * ||row i||_2`
+    /// and return how many were removed. Cone rows are left unchanged.
+    ///
+    /// Exported problems can carry cancellation residues around 1e-15 relative
+    /// to their row. One such entry on a PSD coordinate makes its row touch the
+    /// whole block, which adds a dense clique to the Schur matrix pattern.
+    /// A non-positive `rtol` removes nothing.
+    pub fn drop_small_equality_coefficients(&mut self, rtol: f64) -> usize {
+        if rtol.is_nan() || rtol <= 0.0 || self.zero_rows == 0 {
+            return 0;
+        }
+        let m = self.zero_rows;
+        let mut norm2 = vec![0.0_f64; m];
+        for (&row, &value) in self.a.row.iter().zip(&self.a.value) {
+            if row < m {
+                norm2[row] += value * value;
+            }
+        }
+        let threshold: Vec<f64> = norm2.into_iter().map(|s| rtol * s.sqrt()).collect();
+        let before = self.a.value.len();
+        let mut kept = 0;
+        for k in 0..before {
+            let (row, value) = (self.a.row[k], self.a.value[k]);
+            if row < m && value.abs() < threshold[row] {
+                continue;
+            }
+            self.a.row[kept] = row;
+            self.a.col[kept] = self.a.col[k];
+            self.a.value[kept] = value;
+            kept += 1;
+        }
+        self.a.row.truncate(kept);
+        self.a.col.truncate(kept);
+        self.a.value.truncate(kept);
+        before - kept
+    }
+
+    /// Copy of the solver data without `original_document`.
+    pub(crate) fn clone_without_document(&self) -> Self {
+        Self {
+            a: self.a.clone(),
+            b: self.b.clone(),
+            c: self.c.clone(),
+            blocks: self.blocks.clone(),
+            hermitian_blocks: self.hermitian_blocks.clone(),
+            soc_blocks: self.soc_blocks.clone(),
+            zero_rows: self.zero_rows,
+            objective_offset: self.objective_offset,
+            source_objective_sign: self.source_objective_sign,
+            original_document: Value::Null,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.a.validate()?;
         if self.a.shape[0] == 0 || self.a.shape[1] == 0 {

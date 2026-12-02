@@ -731,3 +731,68 @@ fn large_real_psd_solutions_agree_across_thread_budgets() {
     }
     assert!((objectives[0] - objectives[1]).abs() < 1e-7);
 }
+
+#[test]
+fn drop_small_equality_coefficients_leaves_cone_rows() {
+    let mut p = gram_two(
+        &[([1., 1e-17, 1.], 1.), ([1e-9, 0., 1.], 0.5)],
+        [1., 0., 1.],
+    );
+    let cone_entries = p.a.row.iter().filter(|&&r| r >= p.zero_rows).count();
+    assert_eq!(p.clone().drop_small_equality_coefficients(0.0), 0);
+    assert_eq!(p.drop_small_equality_coefficients(1e-14), 1);
+    assert!(!p.a.value.contains(&1e-17));
+    assert!(p.a.value.contains(&1e-9));
+    assert_eq!(
+        p.a.row.iter().filter(|&&r| r >= p.zero_rows).count(),
+        cone_entries
+    );
+    p.validate().unwrap();
+}
+
+#[test]
+fn drop_tolerance_solves_reduced_model_and_checks_original_data() {
+    let p = gram_two(&[([1., 1e-17, 1.], 1.)], [1., 0., 1.]);
+    let settings = GeneralSettings {
+        drop_tolerance: 1e-14,
+        ..block_settings()
+    };
+    let result = solve(&p, &settings).unwrap();
+    assert_checked_point(&p, &result);
+    assert!((result.primal_objective.unwrap() - 1.).abs() < 1e-8);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.starts_with("Dropped 1 equality coefficients")),
+        "{result:?}"
+    );
+    let plain = solve(&p, &block_settings()).unwrap();
+    assert!(!plain.diagnostics.iter().any(|d| d.starts_with("Dropped")));
+
+    // Dropping a coefficient the optimum depends on must fail the original-data check.
+    let p = gram_two(&[([1., 0.5, 1.], 1.)], [1., -0.1, 1.]);
+    let result = solve(
+        &p,
+        &GeneralSettings {
+            drop_tolerance: 0.5,
+            ..block_settings()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.status, "validation_failed", "{result:?}");
+    assert!(result.internal_errors.unwrap().primal_affine > 1e-3);
+
+    for drop_tolerance in [-1e-14, 1., f64::NAN, f64::INFINITY] {
+        assert!(
+            solve(
+                &p,
+                &GeneralSettings {
+                    drop_tolerance,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+}

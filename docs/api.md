@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `num_threads` | `1` | Positive CPU thread budget for Schur, equality QR, and PSD kernels |
 | `block_schur_bytes` | `None` | Optional byte cap on dense Schur storage (defaults to 512 MiB) |
 | `verbose` | `false` | Print per-iteration IPM progress table to stderr |
+| `drop_tolerance` | `0.0` | Build the IPM model without equality coefficients below this fraction of their row's 2-norm, in `[0, 1)`; candidates are still checked against the unmodified data |
 
 The CLI uses exit 0 for normal JSON output, including limit and certificate results; callers must inspect `status` and `solution_kind`. Help and version also exit 0. Errors print `hermiferro: ...` to stderr and exit 1. `inspect` validates all supplied files before writing any stdout; `export` requires exactly one file. Solver options require explicit values.
 

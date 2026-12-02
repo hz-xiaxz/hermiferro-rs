@@ -33,6 +33,10 @@ pub struct GeneralSettings {
     pub num_threads: usize,
     pub block_schur_bytes: Option<usize>,
     pub verbose: bool,
+    /// Build the IPM model without equality coefficients below this fraction
+    /// of their row's 2-norm; 0 keeps every coefficient. Candidates are still
+    /// checked against the unmodified data.
+    pub drop_tolerance: f64,
 }
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -45,6 +49,7 @@ impl Default for GeneralSettings {
             num_threads: 1,
             block_schur_bytes: None,
             verbose: false,
+            drop_tolerance: 0.0,
         }
     }
 }
@@ -265,10 +270,23 @@ pub fn solve(p: &CanonicalProblem, settings: &GeneralSettings) -> Result<General
         || settings.seconds <= 0.0
         || settings.num_threads == 0
         || settings.block_schur_bytes == Some(0)
+        || !(0.0..1.0).contains(&settings.drop_tolerance)
     {
         return Err(Error::new(
-            "general requires 0 < tolerance < 1, positive finite seconds, positive max_iterations, and positive num_threads/block_schur_bytes",
+            "general requires 0 < tolerance < 1, positive finite seconds, positive max_iterations, positive num_threads/block_schur_bytes, and 0 <= drop_tolerance < 1",
         ));
+    }
+    if settings.drop_tolerance > 0.0 {
+        let mut model = p.clone_without_document();
+        let dropped = model.drop_small_equality_coefficients(settings.drop_tolerance);
+        if dropped > 0 {
+            let inner = GeneralSettings {
+                drop_tolerance: 0.0,
+                ..settings.clone()
+            };
+            let out = solve(&model, &inner)?;
+            return recheck_unmodified(p, out, dropped, started);
+        }
     }
     let max_iter = u32::try_from(settings.max_iterations)
         .map_err(|_| Error::new("general max_iterations exceeds u32"))?;
@@ -994,6 +1012,44 @@ fn generic_hermitian_fallback_checks_packed_hessian_size() {
     );
     assert!(check_generic_hermitian_allocation(&[ConeSpec::HermitianPsd(137)]).is_err());
     assert!(check_generic_hermitian_allocation(&[ConeSpec::HermitianPsd(usize::MAX)]).is_err());
+}
+
+/// Re-check a candidate computed with small equality coefficients removed
+/// against the unmodified problem. A candidate rejected on the reduced data
+/// stays rejected.
+fn recheck_unmodified(
+    p: &CanonicalProblem,
+    mut out: GeneralSolution,
+    dropped: usize,
+    started: Instant,
+) -> Result<GeneralSolution> {
+    out.diagnostics.push(format!(
+        "Dropped {dropped} equality coefficients below drop_tolerance times their row norm; original-data checks use the unmodified A"
+    ));
+    let tol = out.requested_tolerance;
+    match out.solution_kind.as_str() {
+        "point" => {
+            let solved = out.status == "solved";
+            return check_point(p, out, solved, started);
+        }
+        "primal_infeasibility_certificate" | "dual_infeasibility_certificate" => {
+            let errors = if out.solution_kind.starts_with("primal") {
+                check_primal_infeasibility(p, &out.z)?
+            } else {
+                check_dual_infeasibility(p, &out.x, &out.s)?
+            };
+            if !errors.accepted(tol) {
+                out.status = "certificate_check_failed".into();
+                out.solution_kind = "none".into();
+                out.diagnostics
+                    .push("Original-data certificate checks failed".into());
+            }
+            out.certificate_residuals = Some(errors);
+        }
+        _ => {}
+    }
+    out.seconds = started.elapsed().as_secs_f64();
+    Ok(out)
 }
 
 /// Check a candidate against the original affine system and cones.
