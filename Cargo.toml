@@ -2,7 +2,7 @@
 name = "hermiferro"
 version = "0.1.2"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "Native real, complex Hermitian, and second-order cone semidefinite solver in pure Rust"
 homepage = "https://github.com/GiggleLiu/hermiferro-rs"
