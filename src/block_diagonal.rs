@@ -305,7 +305,11 @@ impl PsdBlockDiagonal {
             // 1x1 block: G x G = (g x) g, the same two roundings as the 1x1
             // matmuls, or g x for the root operators.
             let v = gv * input[k];
-            let v = if matches!(op, Operator::Full) { v * gv } else { v };
+            let v = if matches!(op, Operator::Full) {
+                v * gv
+            } else {
+                v
+            };
             if !v.is_finite() {
                 return Err(Error::new("PSD operator output overflow"));
             }

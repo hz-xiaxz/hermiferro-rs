@@ -381,6 +381,21 @@ impl SchurOptions {
     }
 }
 
+/// `HF_SCHUR_QR=1`: solve ill-conditioned late iterations through a QR factor
+/// of the scaled constraint basis (`square_root_fallback`), and prefer dense
+/// Schur storage, the only one that has the fallback, when that basis fits
+/// the Schur memory limit. Off by default: on the KLS and upper-bound
+/// problems it removes the endgame stall (relative objective error b16
+/// 4e-5 -> 2e-10, pw_P2_n 8e-7 -> 3e-10, pj_P2 4e-7 -> 6e-10, with clean
+/// primal-dual pairs), but each QR costs O(n m^2): 2.4 s at 27570 x 3845,
+/// 25-45 s at 51989 x 8249 and about 25 s at 93122 x 10121 on 16 threads,
+/// so those solves take 5-60x longer. The dense Schur matrix and the basis
+/// are separate allocations, each under the limit.
+pub(crate) fn square_root_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_SCHUR_QR").as_deref() == Ok("1"))
+}
+
 pub(crate) fn schur_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HF_SCHUR_LOG").is_some())
@@ -780,6 +795,14 @@ impl BlockKktBackend {
         crate::prof::mark("setup:assembler_done");
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;
+        let mut options = options;
+        if square_root_enabled()
+            && options.mode == SchurMode::Auto
+            && dense_fits
+            && SpdFactor::schur_qr_fits(n, eq, max_schur_bytes)
+        {
+            options.mode = SchurMode::Dense;
+        }
         let mut sparse_selected = None;
         if eq > 0 && layout.sides.len() > 1 {
             sparse_selected = select_sparse(
@@ -1369,7 +1392,7 @@ fn scaled_constraint_basis(layout: &Layout, cones: &CompositeCone, limit: usize)
 /// v0.1.3's square-root fallback: when the dense Schur factor is regularized
 /// or has a pivot below `sqrt(8 eps)` of the largest one
 /// (cancellation in the normal equations), solve the KKT system through a QR
-/// factor of `W F'` instead. `HF_SCHUR_QR=0` disables it (A/B override).
+/// factor of `W F'` instead. Only with `HF_SCHUR_QR=1` (`square_root_enabled`).
 fn square_root_fallback(
     layout: &Layout,
     scaling: &PsdBlockDiagonal,
@@ -1379,7 +1402,10 @@ fn square_root_fallback(
     fact: &SpdFactor,
     regularized: bool,
 ) -> Option<crate::linalg::SchurQr> {
-    if std::env::var("HF_SCHUR_QR").is_ok_and(|v| v == "0") || !scaling.uses_nt_factor() {
+    if !square_root_enabled() || !scaling.uses_nt_factor() {
+        if schur_log() {
+            eprintln!("HF_SCHUR qr-check nt_factor={}", scaling.uses_nt_factor());
+        }
         return None;
     }
     let l = fact.lower();
@@ -1387,6 +1413,12 @@ fn square_root_fallback(
     let (min_l, max_l) = (0..eq)
         .map(|j| l[(j, j)])
         .fold((f64::INFINITY, 0.0_f64), |(a, b), v| (a.min(v), b.max(v)));
+    if schur_log() {
+        eprintln!(
+            "HF_SCHUR qr-check nt_factor=true regularized={regularized} min_l/max_l={:.3e}",
+            min_l / max_l
+        );
+    }
     if !regularized && min_l >= (8.0 * f64::EPSILON).sqrt() * max_l {
         return None;
     }
