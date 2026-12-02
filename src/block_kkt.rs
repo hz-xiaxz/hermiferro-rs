@@ -318,6 +318,12 @@ pub(crate) struct SparseStorage {
     /// Set once a probe fails: the split stays inaccurate as the IPM
     /// approaches the boundary, so later refreshes go dense directly.
     sticky_dense: bool,
+    /// Symbolic analysis and assembly plan of the full pattern (no columns
+    /// split off), kept from setup when dense columns were split off. The
+    /// split solve loses accuracy late in the IPM; the refreshes after that
+    /// use this unsplit sparse factor before falling back to dense storage.
+    unsplit: Option<(SparseAnalysis, SparsePlan)>,
+    max_bytes: usize,
 }
 
 /// Default for `SparseStorage::pin_limit`. Pins grow late in the IPM as the
@@ -326,8 +332,14 @@ pub(crate) struct SparseStorage {
 /// while the split solve stays accurate, then 81, 258, 351, ...). On
 /// pw_P2_n the split solve already loses accuracy at 17-49 pins (probe
 /// residual 2e-3 to 4e-2): the IPM crawls and stops 4e-5 off the optimum.
-/// With 16 it switches to dense there and ends within 3e-7; pw_P3_n is
+/// With 16 it leaves the split there and ends within 3e-7; pw_P3_n is
 /// unchanged (its pins jump from 15 to 46 to 218 in the last iterations).
+///
+/// Past the limit the refreshes use the unsplit sparse factor (`unsplit`)
+/// where it is predicted to beat dense storage, else dense storage. On
+/// pw_P3_n (10121 rows, 16 split-off columns) its last six iterations took
+/// 8.7 s dense and take about 3 s unsplit, with the same iterates
+/// (Intel Xeon w9-3595X, 16 threads). `HF_UNSPLIT=0` goes to dense directly (A/B).
 const PIN_LIMIT: usize = 16;
 
 /// How the block Schur storage is chosen.
@@ -361,7 +373,7 @@ impl SchurOptions {
     }
 }
 
-fn schur_log() -> bool {
+pub(crate) fn schur_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HF_SCHUR_LOG").is_some())
 }
@@ -545,6 +557,7 @@ fn select_sparse(
     let dense_cost = cost::dense(eq, asm_work, gram_ns, threads);
     let nblocks = assembler.block_count();
     let mut best: Option<(f64, usize, SparseAnalysis)> = None;
+    let mut unsplit: Option<(f64, SparseAnalysis)> = None;
     let mut worse = 0;
     // One candidate: pattern without the first k scalar blocks, then its
     // symbolic analysis (`None` = pattern too dense, `Some(Err)` = failed).
@@ -614,8 +627,13 @@ fn select_sparse(
                 );
             }
             if best.as_ref().is_none_or(|(c, _, _)| predicted < *c) {
-                best = Some((predicted, k, analysis));
+                if let Some((c, 0, a)) = best.replace((predicted, k, analysis)) {
+                    unsplit = Some((c, a));
+                }
                 worse = 0;
+            } else if k == 0 {
+                unsplit = Some((predicted, analysis));
+                worse += 1;
             } else {
                 worse += 1;
                 if worse >= 2 {
@@ -623,6 +641,22 @@ fn select_sparse(
                 }
             }
         }
+    }
+    // With the dense columns forced (`HF_DENSE_COLS`), the unsplit pattern
+    // was not among the candidates.
+    if unsplit.is_none() && best.as_ref().is_some_and(|(_, k, _)| *k > 0) {
+        unsplit = analyse(0).and_then(|r| r.ok()).map(|a| {
+            let c = cost::sparse(
+                eq,
+                asm_work,
+                gram_ns,
+                a.factor_flops(),
+                a.solve_nnz(),
+                0,
+                threads,
+            );
+            (c, a)
+        });
     }
     drop(row_sets);
     let (predicted, k, analysis) = best?;
@@ -656,6 +690,18 @@ fn select_sparse(
     let solver =
         SparseSchurSolver::from_analysis(analysis, max_schur_bytes.saturating_sub(w_bytes)).ok()?;
     let plan = assembler.sparse_plan(&exclude).ok()?;
+    // Only where the unsplit factor is predicted to beat dense storage (or
+    // sparse storage is forced).
+    let unsplit = if k > 0 && std::env::var("HF_UNSPLIT").as_deref() != Ok("0") {
+        unsplit
+            .filter(|(c, _)| options.mode == SchurMode::Sparse || !dense_fits || *c < dense_cost)
+            .and_then(|(_, a)| {
+                let plan = assembler.sparse_plan(&[]).ok()?;
+                Some((choose_ordering(a, threads), plan))
+            })
+    } else {
+        None
+    };
     Some(SparseStorage {
         split: SplitSchur::new(solver, dense, eq),
         plan,
@@ -669,6 +715,8 @@ fn select_sparse(
             .and_then(|v| v.parse().ok())
             .unwrap_or(PIN_LIMIT),
         sticky_dense: false,
+        unsplit,
+        max_bytes: max_schur_bytes,
     })
 }
 
@@ -906,11 +954,48 @@ impl BlockKktBackend {
                 crate::prof::add(crate::prof::ASSEMBLE, __t0);
                 let __t1 = std::time::Instant::now();
                 let blocks = self.scaling.blocks();
-                let factored = assembled.and_then(|()| {
+                let mut factored = assembled.and_then(|()| {
                     st.split
                         .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
                 });
                 crate::prof::add(crate::prof::FACTOR, __t1);
+                // The split solve lost accuracy (or broke down): continue with
+                // the unsplit sparse factor, which has no Woodbury step for the
+                // dense columns, before resorting to dense storage.
+                if (factored.is_err() || st.split.pinned() > st.pin_limit)
+                    && let Some((analysis, plan)) = st.unsplit.take()
+                {
+                    let pinned = st.split.pinned();
+                    st.split.release();
+                    if let Ok(solver) = SparseSchurSolver::from_analysis(analysis, st.max_bytes) {
+                        st.split = SplitSchur::new(solver, Vec::new(), eq);
+                        st.split.set_regularized();
+                        st.plan = plan;
+                        if schur_log() {
+                            eprintln!(
+                                "HF_SCHUR switching to unsplit sparse: {pinned} pinned rows > {} or failed factor",
+                                st.pin_limit
+                            );
+                        }
+                        let __t0 = std::time::Instant::now();
+                        let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
+                        let assembled = self.assembler.assemble_sparse_parallel(
+                            &st.plan,
+                            &self.scaling,
+                            col_ptr,
+                            row_idx,
+                            values,
+                            threads,
+                        );
+                        crate::prof::add(crate::prof::ASSEMBLE, __t0);
+                        let __t1 = std::time::Instant::now();
+                        factored = assembled.and_then(|()| {
+                            st.split
+                                .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                        });
+                        crate::prof::add(crate::prof::FACTOR, __t1);
+                    }
+                }
                 if schur_log() {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
@@ -935,6 +1020,11 @@ impl BlockKktBackend {
                     );
                 }
                 let inaccurate = factored.is_ok() && st.split.pinned() > st.pin_limit;
+                // An unsplit factor that breaks down even with the largest
+                // diagonal regularization is not tried again.
+                if factored.is_err() && st.split.is_regularized() {
+                    st.sticky_dense = true;
+                }
                 if (factored.is_err() || inaccurate) && st.dense_fits {
                     // The sparse factor of M_s broke down, or the split solve
                     // lost accuracy (M_s is far more singular than M near the
@@ -2110,6 +2200,84 @@ mod tests {
         }
         assert!(comp.update_scaling(&s_vec, &z_vec));
         (data, comp)
+    }
+
+    /// Past the pin limit a split refresh continues on the unsplit sparse
+    /// factor (regularized, no pins) instead of dense storage, and its Schur
+    /// and refined KKT solves match the dense factor.
+    #[test]
+    fn split_past_pin_limit_switches_to_unsplit_sparse() {
+        let settings = IpmSettings::default();
+        for dense_h in [1.0, 1e6, 1e10] {
+            let (data, comp) = split_fixture(dense_h);
+            let eq = Layout::new(&data.a, &data.cones).unwrap().eq;
+            let dense_opts = SchurOptions {
+                mode: SchurMode::Dense,
+                dense_cols: None,
+            };
+            let mut dense = BlockKkt::new(
+                BlockKktBackend::new_with_schur_options(&data, MAX_SCHUR_BYTES, 1, dense_opts)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(dense.update(&comp, &settings));
+            let rhs = Matrix::from_fn(eq, 1, |i, _| ((i * 7 % 13) as f64 - 6.0) / 5.0);
+            let mut expected = rhs.clone();
+            dense.backend.solve_schur_in_place(&mut expected).unwrap();
+            let scale = (0..eq).fold(0.0f64, |m, i| m.max(expected[(i, 0)].abs()));
+            for threads in [1, 3] {
+                let opts = SchurOptions {
+                    mode: SchurMode::Sparse,
+                    dense_cols: Some(4),
+                };
+                let backend =
+                    BlockKktBackend::new_with_schur_options(&data, MAX_SCHUR_BYTES, threads, opts)
+                        .unwrap();
+                let mut sparse = BlockKkt::new(backend).unwrap();
+                {
+                    let SchurStorage::Sparse(st) = &mut sparse.backend.schur_storage else {
+                        panic!("expected sparse Schur storage");
+                    };
+                    assert!(st.unsplit.is_some(), "no unsplit analysis kept");
+                    // The fixture pins at least two rows.
+                    st.pin_limit = 0;
+                }
+                for round in 0..2 {
+                    assert!(sparse.update(&comp, &settings), "h={dense_h} round {round}");
+                    let SchurStorage::Sparse(st) = &sparse.backend.schur_storage else {
+                        panic!("expected sparse Schur storage");
+                    };
+                    assert!(!st.dense_active, "h={dense_h} round {round}: went dense");
+                    assert!(st.unsplit.is_none() && st.split.is_regularized());
+                    assert_eq!((st.split.dense.len(), st.split.pinned()), (0, 0));
+                    let mut actual = rhs.clone();
+                    sparse.backend.solve_schur_in_place(&mut actual).unwrap();
+                    for i in 0..eq {
+                        let (a, b) = (actual[(i, 0)], expected[(i, 0)]);
+                        assert!(
+                            (a - b).abs() <= 1e-8 * scale,
+                            "h={dense_h} t={threads} row {i}: {a} vs {b}"
+                        );
+                    }
+                }
+                let n = data.n;
+                let full: Vec<f64> = (0..n + data.m)
+                    .map(|i| ((i * 13 % 23) as f64 - 11.0) / 7.0)
+                    .collect();
+                sparse.set_rhs(&full[..n], &full[n..]);
+                dense.set_rhs(&full[..n], &full[n..]);
+                let (mut xs, mut zs) = (vec![0.0; n], vec![0.0; data.m]);
+                let (mut xd, mut zd) = (vec![0.0; n], vec![0.0; data.m]);
+                assert!(sparse.solve(Some(&mut xs), Some(&mut zs), &settings));
+                assert!(dense.solve(Some(&mut xd), Some(&mut zd), &settings));
+                for (&a, &b) in xs.iter().chain(&zs).zip(xd.iter().chain(&zd)) {
+                    assert!(
+                        (a - b).abs() < 1e-9 * (1.0 + b.abs()),
+                        "h={dense_h}: {a} vs {b}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

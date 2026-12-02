@@ -29,6 +29,9 @@ use crate::{Error, Result};
 
 /// Pivots of the scaled `M_s` at or below this are pinned.
 pub(crate) const DEFAULT_PIN_EPS: f64 = 1e-11;
+/// Diagonal shifts tried, in order, by a regularized factorization (unit
+/// diagonal scale).
+const REG_LADDER: [f64; 3] = [1e-14, 1e-12, 1e-10];
 /// Diagonal added to a pinned row of the scaled `M_s` (unit diagonal scale).
 const PIN_DELTA: f64 = 1.0;
 
@@ -58,6 +61,9 @@ pub(crate) struct SplitSchur {
     cap: SmallLu,
     uu: Vec<f64>,
     pinned: usize,
+    /// `Some(delta)` in regularized mode: the diagonal shift of the last
+    /// successful factorization (kept as the first one tried next time).
+    reg_delta: Option<f64>,
     /// Rows pinned so far (kept across refreshes).
     pins_set: Vec<bool>,
     /// Seconds of the last refresh: factor (all rounds), W, capacitance; rounds.
@@ -91,6 +97,7 @@ impl SplitSchur {
             pins_set: vec![false; eq],
             timings: [0.0; 4],
             probe_residual: 0.0,
+            reg_delta: None,
             factored: false,
         }
     }
@@ -116,6 +123,19 @@ impl SplitSchur {
     /// Rows pinned at the last factorization.
     pub(crate) fn pinned(&self) -> usize {
         self.pinned
+    }
+
+    /// Regularize instead of pinning: small pivots of the scaled matrix are
+    /// handled by adding `delta` (from `REG_LADDER`) to the whole unit
+    /// diagonal, and iterative refinement against the original KKT operator
+    /// corrects the solves. Only for a split without dense columns.
+    pub(crate) fn set_regularized(&mut self) {
+        debug_assert!(self.dense.is_empty());
+        self.reg_delta = Some(0.0);
+    }
+
+    pub(crate) fn is_regularized(&self) -> bool {
+        self.reg_delta.is_some()
     }
 
     /// Completes a refresh after `M_s` was assembled into `self.sparse`:
@@ -157,6 +177,48 @@ impl SplitSchur {
             for (&r, v) in rows.iter().zip(vals.iter_mut()) {
                 *v *= self.dinv[r];
             }
+        }
+        if let Some(start) = self.reg_delta {
+            let t_factor = std::time::Instant::now();
+            let mut added = 0.0;
+            let mut ok = None;
+            // Same shift as the dense Schur factor: delta * max(diag M) on every
+            // row of M, i.e. delta * max(d) / d_j on the unit diagonal. (delta on
+            // the unit diagonal alone, a far smaller shift on the rows with a
+            // small diagonal, left pw_P3_n stalling at mu ~ 2e-7.)
+            let max_d = self
+                .dinv
+                .iter()
+                .fold(0.0f64, |m, &v| m.max((v * v).recip()));
+            for d in std::iter::once(start).chain(REG_LADDER.into_iter().filter(|&d| d > start)) {
+                let inc = d - added;
+                if inc != 0.0 {
+                    for j in 0..eq {
+                        self.sparse
+                            .add_diag(j, inc * max_d * self.dinv[j] * self.dinv[j]);
+                    }
+                    added = d;
+                }
+                if self.sparse.factorize_checked(threads, 0.0)?.is_ok() {
+                    ok = Some(d);
+                    break;
+                }
+            }
+            self.timings[0] = t_factor.elapsed().as_secs_f64();
+            let Some(d) = ok else {
+                return Err(Error::new("regularized sparse Schur factor broke down"));
+            };
+            if d != start && crate::block_kkt::schur_log() {
+                eprintln!("HF_SCHUR unsplit sparse factor regularized by {d:e} * max diag");
+            }
+            self.reg_delta = Some(d);
+            self.pinned = 0;
+            self.w = Matrix::zeros(eq, 0);
+            self.factored = true;
+            if probe {
+                self.probe_residual = self.probe()?;
+            }
+            return Ok(());
         }
         // Pin up front, exactly: rows that are zero in M_s and rows pinned in
         // earlier refreshes (`P = M_s + delta sum_p e_p e_p'`). The regularized
