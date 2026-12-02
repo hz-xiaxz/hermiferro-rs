@@ -19,10 +19,9 @@ struct Layout {
     eq: usize,
     sides: Vec<usize>,
     d: Vec<f64>,
-    // F = E D^-1, in column-major COO order.
-    f: SparseCoo,
-    // The same F in compressed row and column form for the threaded products,
+    // F = E D^-1 in compressed row and column form for the threaded products,
     // and the worker pool they run on (built on the first threaded product).
+    // `f_csc` keeps the column-major COO order of the terms (`f_coo`).
     f_csr: Compressed,
     f_csc: Compressed,
     pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
@@ -100,19 +99,32 @@ impl Layout {
             *v /= d[col];
         }
         crate::finite(&f.value, "scaled block constraints")?;
-        let f_csc = Compressed::from_grouped(n, &f.col, &f.row, &f.value);
         let f_csr = Compressed::from_coo(eq, &f.row, &f.col, &f.value);
+        let f_csc = Compressed::from_grouped(n, &f.col, f.row, f.value);
         Ok(Self {
             n,
             eq,
             sides,
             d,
-            f,
             f_csr,
             f_csc,
             pool: std::sync::OnceLock::new(),
             overlapping,
         })
+    }
+    /// F as COO in column-major order (the order `Layout::new` read it in).
+    fn f_coo(&self) -> SparseCoo {
+        let nnz = self.f_csc.index.len();
+        let mut col = Vec::with_capacity(nnz);
+        for k in 0..self.n {
+            col.extend(std::iter::repeat_n(k, self.f_csc.ptr[k + 1] - self.f_csc.ptr[k]));
+        }
+        SparseCoo {
+            shape: [self.eq, self.n],
+            row: self.f_csc.index.clone(),
+            col,
+            value: self.f_csc.value.clone(),
+        }
     }
     /// `out = F x`. Each row sums its terms in the column-major COO order, so
     /// the result is bitwise identical to the serial COO loop for every
@@ -159,7 +171,7 @@ impl Compressed {
     const MIN_TERMS_PER_THREAD: usize = 1 << 15;
 
     /// From triplets already grouped by nondecreasing `outer` (COO column order).
-    fn from_grouped(len: usize, outer: &[usize], inner: &[usize], value: &[f64]) -> Self {
+    fn from_grouped(len: usize, outer: &[usize], inner: Vec<usize>, value: Vec<f64>) -> Self {
         let mut ptr = vec![0usize; len + 1];
         for &k in outer {
             ptr[k + 1] += 1;
@@ -170,8 +182,8 @@ impl Compressed {
         debug_assert!(outer.windows(2).all(|w| w[0] <= w[1]));
         Self {
             ptr,
-            index: inner.to_vec(),
-            value: value.to_vec(),
+            index: inner,
+            value,
         }
     }
 
@@ -264,13 +276,16 @@ pub(crate) fn overlapping_equality_terms(
     if !layout.overlapping {
         return Ok(None);
     }
-    let f = &layout.f;
+    let f = &layout.f_csc;
     Ok(Some(
-        f.row
-            .iter()
-            .zip(&f.col)
-            .zip(&f.value)
-            .map(|((&row, &column), &value)| Coefficient { row, column, value })
+        (0..layout.n)
+            .flat_map(|column| {
+                (f.ptr[column]..f.ptr[column + 1]).map(move |t| Coefficient {
+                    row: f.index[t],
+                    column,
+                    value: f.value[t],
+                })
+            })
             .collect(),
     ))
 }
@@ -526,13 +541,15 @@ fn select_sparse(
     let mut worse = 0;
     // One candidate: pattern without the first k scalar blocks, then its
     // symbolic analysis (`None` = pattern too dense, `Some(Err)` = failed).
+    // The block row sets do not depend on k: build them once and share them.
+    let row_sets = assembler.block_row_sets()?;
     let analyse = |k: usize| -> Option<Result<SparseAnalysis>> {
         let mut exclude = vec![false; nblocks];
         for &(b, _) in &scalars[..k] {
             exclude[b] = true;
         }
-        let col_rows = assembler.row_cooccurrence_excluding(&exclude, abort)?;
-        Some(SparseAnalysis::new(eq, &col_rows))
+        let (col_ptr, row_idx) = row_sets.lower_pattern(&exclude, abort)?;
+        Some(SparseAnalysis::from_lower_csc(eq, col_ptr, row_idx))
     };
     // Candidates are analysed in batches on separate threads (each analysis
     // is serial) and then taken in order with the same stopping rule, so the
@@ -600,6 +617,7 @@ fn select_sparse(
             }
         }
     }
+    drop(row_sets);
     let (predicted, k, analysis) = best?;
     let chosen = match options.mode {
         SchurMode::Sparse => true,
@@ -680,7 +698,7 @@ impl BlockKktBackend {
         }
         let (n, eq) = (layout.n, layout.eq);
         let form = BlockPsdEquality {
-            b_matrix: layout.f.clone(),
+            b_matrix: layout.f_coo(),
             b: vec![0.; eq],
             c: vec![0.; n],
             blocks: layout.sides.clone(),
@@ -690,7 +708,8 @@ impl BlockKktBackend {
         };
         let scaling = PsdBlockDiagonal::identity(&layout.sides)?;
         crate::prof::mark("setup:form_done");
-        let assembler = SparseSchur::new_threaded(&form, threads)?;
+        let mut assembler = SparseSchur::new_threaded(&form, threads)?;
+        drop(form);
         crate::prof::mark("setup:assembler_done");
         let dense_bytes = crate::schur::required_bytes(eq)?;
         let dense_fits = dense_bytes <= max_schur_bytes;
@@ -706,6 +725,9 @@ impl BlockKktBackend {
             );
         }
         crate::prof::mark("setup:storage_choice_done");
+        // Setup is done with the per-block entry lists that DiagPart and
+        // SmallPart hold copies of.
+        assembler.release_fast_block_entries();
         let schur_storage = if let Some(sparse) = sparse_selected {
             SchurStorage::Sparse(Box::new(sparse))
         } else if dense_fits {
@@ -722,8 +744,9 @@ impl BlockKktBackend {
                 "block Schur matrix requires {dense_bytes} bytes, exceeding guard {max_schur_bytes}"
             )));
         };
+        // Same per-row summation order as the column-major COO.
         let mut identity_diag = vec![0.0; eq];
-        for (&r, &v) in layout.f.row.iter().zip(&layout.f.value) {
+        for (&r, &v) in layout.f_csc.index.iter().zip(&layout.f_csc.value) {
             identity_diag[r] += v * v;
         }
         Ok(Self {
@@ -921,6 +944,9 @@ impl SchurBackend for BlockKktBackend {
                     // the rest of the solve once accuracy was lost.
                     if inaccurate {
                         st.sticky_dense = true;
+                        // Sparse storage is not used again; free it before the
+                        // dense matrix is allocated.
+                        st.split.release();
                         if schur_log() {
                             eprintln!(
                                 "HF_SCHUR switching to dense: {} pinned rows > {}",
@@ -1113,7 +1139,7 @@ mod tests {
             scaling.set_block_column_major(i, g).unwrap();
         }
         let form = BlockPsdEquality {
-            b_matrix: layout.f.clone(),
+            b_matrix: layout.f_coo(),
             b: vec![0.; layout.eq],
             c: vec![0.; layout.n],
             blocks: layout.sides.clone(),
@@ -1527,10 +1553,21 @@ mod tests {
     }
 
     fn original_schur(solver: &BlockKkt) -> Matrix {
-        let mut original = Matrix::zeros(solver.backend.layout.eq, solver.backend.layout.eq);
-        solver
-            .backend
-            .assembler
+        // The backend's assembler has released its scalar entry lists, so the
+        // full-matrix reference is assembled by a fresh one.
+        let layout = &solver.backend.layout;
+        let form = BlockPsdEquality {
+            b_matrix: layout.f_coo(),
+            b: vec![0.; layout.eq],
+            c: vec![0.; layout.n],
+            blocks: layout.sides.clone(),
+            scales: crate::expected_scales(&layout.sides, layout.n).unwrap(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let mut original = Matrix::zeros(layout.eq, layout.eq);
+        SparseSchur::new(&form)
+            .unwrap()
             .assemble_blocks_into(&solver.backend.scaling, &mut original)
             .unwrap();
         original
@@ -1538,7 +1575,7 @@ mod tests {
 
     fn form_for_layout(layout: &Layout) -> BlockPsdEquality {
         BlockPsdEquality {
-            b_matrix: layout.f.clone(),
+            b_matrix: layout.f_coo(),
             b: vec![0.; layout.eq],
             c: vec![0.; layout.n],
             blocks: layout.sides.clone(),

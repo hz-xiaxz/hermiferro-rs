@@ -100,6 +100,14 @@ impl SplitSchur {
         self.sparse.invalidate();
     }
 
+    /// Frees the sparse factor and `W` once the solve uses dense storage for
+    /// the rest of the run; only `invalidate` and the counters stay usable.
+    pub(crate) fn release(&mut self) {
+        self.sparse.release_numeric();
+        self.w = Matrix::zeros(0, 0);
+        self.factored = false;
+    }
+
     /// Rank of the low-rank correction at the last factorization.
     pub(crate) fn rank(&self) -> usize {
         self.signs.len()

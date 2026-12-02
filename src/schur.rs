@@ -154,6 +154,9 @@ pub struct SparseSchur {
     small: SmallPart,
     /// Blocks assembled by the whole-block Gram kernel on dense storage.
     gram: Vec<Option<gram::GramBlock>>,
+    /// Set by `release_fast_block_entries`: the entry lists of the blocks
+    /// that `diag` and `small` assemble are gone.
+    released: bool,
 }
 
 /// The 1x1 blocks (scalar or orthant coordinates). Their lower Schur
@@ -918,6 +921,7 @@ impl SparseSchur {
             diag: DiagPart::default(),
             small: SmallPart::default(),
             gram: Vec::new(),
+            released: false,
         };
         crate::prof::mark("asm_new:blocks");
         schur.diag = DiagPart::new(m, &schur.blocks);
@@ -1149,36 +1153,66 @@ impl SparseSchur {
 
     /// Row co-occurrence of the blocks not marked in `exclude` (indexed by
     /// block; an empty slice excludes none).
+    #[cfg(test)]
     pub(crate) fn row_cooccurrence_excluding(
         &self,
         exclude: &[bool],
         abort_if_nnz_exceeds: Option<usize>,
     ) -> Option<Vec<Vec<usize>>> {
-        if self.blocks.len() <= 1 || self.m == 0 {
+        let (col_ptr, row_idx) = self
+            .block_row_sets()?
+            .lower_pattern(exclude, abort_if_nnz_exceeds)?;
+        Some(crate::schur_factor::csc_to_columns(&col_ptr, &row_idx))
+    }
+
+    /// Row sets of all blocks, for co-occurrence patterns with blocks left out
+    /// (`None` for a single block or no equality rows).
+    pub(crate) fn block_row_sets(&self) -> Option<crate::schur_factor::BlockRowSets> {
+        if self.released || self.blocks.len() <= 1 || self.m == 0 {
             return None;
         }
-        let block_rows: Vec<Vec<usize>> = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(b, _)| !exclude.get(*b).copied().unwrap_or(false))
-            .map(|(_, b)| {
-                let mut rs: Vec<usize> = b
-                    .singletons
-                    .iter()
-                    .map(|(r, _)| *r)
-                    .chain(b.rows.iter().map(|(r, _)| *r))
-                    .collect();
-                rs.sort_unstable();
-                rs.dedup();
-                rs
-            })
-            .collect();
-        crate::schur_factor::lower_cooccurrence_from_blocks(
-            self.m,
-            block_rows.iter().map(Vec::as_slice),
-            abort_if_nnz_exceeds,
-        )
+        let mut builder = crate::schur_factor::BlockRowSetsBuilder::new(self.m);
+        let mut rs: Vec<usize> = Vec::new();
+        for b in &self.blocks {
+            rs.clear();
+            rs.extend(b.singletons.iter().map(|(r, _)| *r));
+            rs.extend(b.rows.iter().map(|(r, _)| *r));
+            rs.sort_unstable();
+            rs.dedup();
+            builder.push_block(&rs);
+        }
+        builder.finish()
+    }
+
+    /// Frees the entry lists of the blocks that `DiagPart` and `SmallPart`
+    /// assemble from their own copies (on large models, mostly the scalar
+    /// coordinates). Both block-KKT paths (`assemble_blocks_lower_parallel_into`,
+    /// `assemble_sparse_parallel`) skip those lists; the full-matrix reference
+    /// assembly, `sparse_plan` and the row-set builders refuse to run afterwards.
+    pub(crate) fn release_fast_block_entries(&mut self) {
+        for (b, block) in self.blocks.iter_mut().enumerate() {
+            if self.diag.is_fast(b) || self.small.fast.get(b).copied().unwrap_or(false) {
+                *block = Block {
+                    side: block.side,
+                    rows: Vec::new(),
+                    singletons: Vec::new(),
+                    sing_buckets: Vec::new(),
+                    touched: Vec::new(),
+                    kernels: Vec::new(),
+                    dense_kernel: block.dense_kernel,
+                };
+            }
+        }
+        self.released = true;
+    }
+
+    fn check_not_released(&self) -> Result<()> {
+        if self.released {
+            return Err(Error::new(
+                "Schur block entry lists were released after setup",
+            ));
+        }
+        Ok(())
     }
 
     /// Number of cone blocks.
@@ -1236,6 +1270,7 @@ impl SparseSchur {
     }
 
     pub(crate) fn sparse_plan(&self, exclude: &[bool]) -> Result<SparsePlan> {
+        self.check_not_released()?;
         let gram = std::env::var("HF_SPARSE_GRAM").as_deref() != Ok("0");
         let small_gram = gram && !self.small.gram.is_empty();
         let left_out = |b: usize| {
@@ -1615,6 +1650,7 @@ impl SparseSchur {
         scaling: &PsdBlockDiagonal,
         sparse: &mut crate::schur_factor::SparseSchurSolver,
     ) -> Result<()> {
+        self.check_not_released()?;
         let blocks = scaling.blocks();
         if blocks.len() != self.blocks.len() {
             return Err(Error::new("Schur scaling block count mismatch"));
@@ -1655,6 +1691,7 @@ impl SparseSchur {
         scaling: impl ExactSizeIterator<Item = &'a Matrix> + Clone,
         out: &mut Matrix,
     ) -> Result<()> {
+        self.check_not_released()?;
         if scaling.len() != self.blocks.len() {
             return Err(Error::new("Schur scaling block count mismatch"));
         }

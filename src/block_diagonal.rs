@@ -43,7 +43,8 @@ impl PsdBlockDiagonal {
                 .ok_or_else(|| Error::new("PSD block dimension overflow"))?;
             offsets.push(cursor);
             blocks.push(Matrix::identity(n, n));
-            work.push(CongruenceWork::new(n));
+            // `apply` handles 1x1 blocks without the workspace.
+            work.push(CongruenceWork::new(if n == 1 { 0 } else { n }));
         }
         Ok(Self {
             blocks,

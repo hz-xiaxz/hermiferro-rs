@@ -4,7 +4,7 @@
 //! pre-allocated numeric factor and scratch buffers reused across IPM iterations.
 use crate::linalg::{Matrix, check_finite};
 use crate::{Error, Result, finite};
-use colmat::dyn_stack::{MemBuffer, MemStack};
+use colmat::dyn_stack::{MemBuffer, MemStack, StackReq};
 use colmat::linalg::cholesky::llt::factor::LltError;
 use colmat::sparse::linalg::cholesky::{
     LltRef, SymbolicCholesky, SymbolicCholeskyRaw, factorize_symbolic_cholesky,
@@ -30,59 +30,183 @@ pub(crate) fn lower_cooccurrence_from_blocks<'a>(
     lower_cooccurrence_bitset(eq, block_rows, abort_if_nnz_exceeds)
 }
 
+/// Sorted distinct equality rows of each block and, per row, the blocks that
+/// contain it. Built once and shared (read-only) by every storage-choice
+/// candidate; each candidate only excludes some blocks.
+pub(crate) struct BlockRowSets {
+    eq: usize,
+    words: usize,
+    /// Block `b`'s rows are `rows[rptr[b]..rptr[b + 1]]`.
+    rptr: Vec<usize>,
+    rows: Vec<u32>,
+    /// Row `r` lies in the blocks `blocks[bptr[r]..bptr[r + 1]]`, ascending.
+    bptr: Vec<usize>,
+    blocks: Vec<u32>,
+    /// Per block, the start of its row bitset in `bits` (in words) for blocks
+    /// with many rows, or `NARROW` for blocks whose rows are set one by one.
+    wide: Vec<usize>,
+    bits: Vec<u64>,
+}
+
+const NARROW: usize = usize::MAX;
+
+/// Accumulates blocks for [`BlockRowSets`].
+pub(crate) struct BlockRowSetsBuilder {
+    eq: usize,
+    rptr: Vec<usize>,
+    rows: Vec<u32>,
+}
+
+impl BlockRowSetsBuilder {
+    pub(crate) fn new(eq: usize) -> Self {
+        Self {
+            eq,
+            rptr: vec![0],
+            rows: Vec::new(),
+        }
+    }
+
+    /// Adds one block; `rows` must be sorted, distinct and `< eq`.
+    pub(crate) fn push_block(&mut self, rows: &[usize]) {
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(rows.last().is_none_or(|&r| r < self.eq));
+        self.rows.extend(rows.iter().map(|&r| r as u32));
+        self.rptr.push(self.rows.len());
+    }
+
+    /// `None` when the row or block count does not fit the u32 indices.
+    pub(crate) fn finish(self) -> Option<BlockRowSets> {
+        let Self { eq, rptr, rows } = self;
+        let nblocks = rptr.len() - 1;
+        if eq >= u32::MAX as usize || nblocks >= u32::MAX as usize {
+            return None;
+        }
+        let words = eq.div_ceil(64);
+        let mut bptr = vec![0usize; eq + 1];
+        for &r in &rows {
+            bptr[r as usize + 1] += 1;
+        }
+        for r in 0..eq {
+            bptr[r + 1] += bptr[r];
+        }
+        let mut next = bptr[..eq].to_vec();
+        let mut blocks = vec![0u32; rows.len()];
+        // A block with many rows is cheaper to OR in as a bitset than to set
+        // row by row.
+        let wide_rows = (words / 2).max(8);
+        let mut wide = vec![NARROW; nblocks];
+        let nwide = (0..nblocks)
+            .filter(|&b| rptr[b + 1] - rptr[b] >= wide_rows)
+            .count();
+        let mut bits = vec![0u64; nwide * words];
+        let mut used = 0usize;
+        for b in 0..nblocks {
+            let rs = &rows[rptr[b]..rptr[b + 1]];
+            for &r in rs {
+                blocks[next[r as usize]] = b as u32;
+                next[r as usize] += 1;
+            }
+            if rs.len() >= wide_rows {
+                wide[b] = used;
+                let w = &mut bits[used..used + words];
+                for &r in rs {
+                    w[r as usize / 64] |= 1u64 << (r % 64);
+                }
+                used += words;
+            }
+        }
+        Some(BlockRowSets {
+            eq,
+            words,
+            rptr,
+            rows,
+            bptr,
+            blocks,
+            wide,
+            bits,
+        })
+    }
+}
+
+impl BlockRowSets {
+    /// Lower-triangle co-occurrence pattern of the blocks not marked in
+    /// `exclude` (indexed by block; missing entries are kept), as CSC
+    /// `(col_ptr, row_idx)` with sorted rows and the diagonal in every column:
+    /// column j is the union of the row sets (rows `>= j`) of the blocks that
+    /// contain row j. `None` once the running nnz exceeds `abort_if_nnz_exceeds`.
+    pub(crate) fn lower_pattern(
+        &self,
+        exclude: &[bool],
+        abort_if_nnz_exceeds: Option<usize>,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        let (eq, words) = (self.eq, self.words);
+        let mut acc = vec![0u64; words];
+        let mut col_ptr = Vec::with_capacity(eq + 1);
+        col_ptr.push(0usize);
+        let mut row_idx: Vec<usize> = Vec::new();
+        for j in 0..eq {
+            let w0 = j / 64;
+            acc[w0..].fill(0);
+            acc[w0] |= 1u64 << (j % 64);
+            for &b in &self.blocks[self.bptr[j]..self.bptr[j + 1]] {
+                let b = b as usize;
+                if exclude.get(b).copied().unwrap_or(false) {
+                    continue;
+                }
+                let start = self.wide[b];
+                if start != NARROW {
+                    let src = &self.bits[start..start + words];
+                    for (d, s) in acc[w0..].iter_mut().zip(&src[w0..]) {
+                        *d |= *s;
+                    }
+                } else {
+                    let rs = &self.rows[self.rptr[b]..self.rptr[b + 1]];
+                    let from = rs.partition_point(|&r| (r as usize) < j);
+                    for &r in &rs[from..] {
+                        acc[r as usize / 64] |= 1u64 << (r % 64);
+                    }
+                }
+            }
+            acc[w0] &= !0u64 << (j % 64);
+            let count: usize = acc[w0..].iter().map(|x| x.count_ones() as usize).sum();
+            if let Some(limit) = abort_if_nnz_exceeds
+                && row_idx.len().saturating_add(count) > limit
+            {
+                return None;
+            }
+            row_idx.reserve(count);
+            for (k, &x) in acc[w0..].iter().enumerate() {
+                let mut x = x;
+                while x != 0 {
+                    row_idx.push((w0 + k) * 64 + x.trailing_zeros() as usize);
+                    x &= x - 1;
+                }
+            }
+            col_ptr.push(row_idx.len());
+        }
+        row_idx.shrink_to_fit();
+        Some((col_ptr, row_idx))
+    }
+}
+
+/// Splits a CSC pattern into one row list per column.
+pub(crate) fn csc_to_columns(col_ptr: &[usize], row_idx: &[usize]) -> Vec<Vec<usize>> {
+    col_ptr.windows(2).map(|w| row_idx[w[0]..w[1]].to_vec()).collect()
+}
+
 /// Same result as the pair-pushing loop (sorted distinct rows `>= j` per column,
-/// same abort rule in the same column order), from a bitset union per column:
-/// column j is the union of the row sets of the blocks that contain row j.
+/// same abort rule in the same column order), via [`BlockRowSets`].
 fn lower_cooccurrence_bitset<'a>(
     eq: usize,
     block_rows: impl IntoIterator<Item = &'a [usize]>,
     abort_if_nnz_exceeds: Option<usize>,
 ) -> Option<Vec<Vec<usize>>> {
-    let words = eq.div_ceil(64);
-    let blocks: Vec<&[usize]> = block_rows.into_iter().collect();
-    // bitset per block, and the blocks containing each row
-    let mut bits = vec![0u64; blocks.len() * words];
-    let mut per_row: Vec<Vec<u32>> = vec![Vec::new(); eq];
-    for (b, rows) in blocks.iter().enumerate() {
-        let w = &mut bits[b * words..(b + 1) * words];
-        for &r in rows.iter() {
-            w[r / 64] |= 1u64 << (r % 64);
-            per_row[r].push(b as u32);
-        }
+    let mut builder = BlockRowSetsBuilder::new(eq);
+    for rows in block_rows {
+        builder.push_block(rows);
     }
-    let mut acc = vec![0u64; words];
-    let mut cols = Vec::with_capacity(eq);
-    let mut total_nnz = 0usize;
-    #[allow(clippy::needless_range_loop)] // the index is also used as a value
-    for j in 0..eq {
-        let w0 = j / 64;
-        acc[w0..].fill(0);
-        acc[w0] |= 1u64 << (j % 64);
-        for &b in &per_row[j] {
-            let src = &bits[b as usize * words..(b as usize + 1) * words];
-            for (d, s) in acc[w0..].iter_mut().zip(&src[w0..]) {
-                *d |= *s;
-            }
-        }
-        acc[w0] &= !0u64 << (j % 64);
-        let count: usize = acc[w0..].iter().map(|x| x.count_ones() as usize).sum();
-        total_nnz = total_nnz.saturating_add(count);
-        if let Some(limit) = abort_if_nnz_exceeds
-            && total_nnz > limit
-        {
-            return None;
-        }
-        let mut col = Vec::with_capacity(count);
-        for (k, &x) in acc[w0..].iter().enumerate() {
-            let mut x = x;
-            while x != 0 {
-                col.push((w0 + k) * 64 + x.trailing_zeros() as usize);
-                x &= x - 1;
-            }
-        }
-        cols.push(col);
-    }
-    Some(cols)
+    let (col_ptr, row_idx) = builder.finish()?.lower_pattern(&[], abort_if_nnz_exceeds)?;
+    Some(csc_to_columns(&col_ptr, &row_idx))
 }
 
 /// METIS nested-dissection ordering (`perm[new] = old`) of the graph of a
@@ -161,7 +285,29 @@ impl SparseAnalysis {
         let mut col_ptr = Vec::with_capacity(eq + 1);
         col_ptr.push(0usize);
         let mut total_nnz = 0usize;
-        for (j, rows) in col_rows.iter().enumerate() {
+        for rows in col_rows {
+            total_nnz = total_nnz
+                .checked_add(rows.len())
+                .ok_or_else(|| Error::new("sparse Schur nnz overflow"))?;
+            col_ptr.push(total_nnz);
+        }
+        let mut row_idx = Vec::new();
+        row_idx
+            .try_reserve_exact(total_nnz)
+            .map_err(|_| Error::new("cannot allocate sparse Schur indices"))?;
+        for rows in col_rows {
+            row_idx.extend_from_slice(rows);
+        }
+        Self::from_lower_csc(eq, col_ptr, row_idx)
+    }
+
+    /// Same as [`Self::new`] from a CSC lower pattern, without copying it.
+    pub(crate) fn from_lower_csc(eq: usize, col_ptr: Vec<usize>, row_idx: Vec<usize>) -> Result<Self> {
+        if eq == 0 || col_ptr.len() != eq + 1 || col_ptr[eq] != row_idx.len() {
+            return Err(Error::new("invalid sparse Schur dimensions"));
+        }
+        for j in 0..eq {
+            let rows = &row_idx[col_ptr[j]..col_ptr[j + 1]];
             let mut prev = None;
             let mut has_diag = false;
             for &r in rows {
@@ -183,17 +329,6 @@ impl SparseAnalysis {
             if !has_diag {
                 return Err(Error::new("sparse Schur column missing diagonal entry"));
             }
-            total_nnz = total_nnz
-                .checked_add(rows.len())
-                .ok_or_else(|| Error::new("sparse Schur nnz overflow"))?;
-            col_ptr.push(total_nnz);
-        }
-        let mut row_idx = Vec::new();
-        row_idx
-            .try_reserve_exact(total_nnz)
-            .map_err(|_| Error::new("cannot allocate sparse Schur indices"))?;
-        for rows in col_rows {
-            row_idx.extend_from_slice(rows);
         }
         let symbolic_a = SymbolicSparseColMat::new_checked(eq, eq, col_ptr, None, row_idx);
         let symbolic_llt = factorize_symbolic_cholesky(
@@ -622,7 +757,20 @@ impl SparseSchurSolver {
     }
 
     pub(crate) fn nnz_l(&self) -> usize {
-        self.numeric.len()
+        self.symbolic_llt.len_val()
+    }
+
+    /// Frees the numeric storage (values, factor, scratch, tree plan); the
+    /// symbolic analysis stays. For a solve that has moved to dense storage
+    /// for good: the solver must not be assembled or factored again.
+    pub(crate) fn release_numeric(&mut self) {
+        self.values = Vec::new();
+        self.numeric = Vec::new();
+        self.factor_scratch = MemBuffer::new(StackReq::EMPTY);
+        self.solve_scratch = Mutex::new(MemBuffer::new(StackReq::EMPTY));
+        self.col_buf = Vec::new();
+        self.tree = None;
+        self.factored = false;
     }
 
     pub(crate) fn is_factored(&self) -> bool {

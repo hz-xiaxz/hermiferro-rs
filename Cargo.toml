@@ -36,6 +36,8 @@ strip = "symbols"
 default = []
 native-lapack = []
 ffi = []
+# mimalloc as the global allocator of the `hermiferro` binary (memory A/B).
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -44,3 +46,4 @@ colmat = { version = "0.34.0", default-features = false, features = ["std", "lin
 num-complex = "0.4"
 rayon = "1.12"
 metis-sys = "0.3.2"
+mimalloc = { version = "0.1", optional = true, default-features = false }
