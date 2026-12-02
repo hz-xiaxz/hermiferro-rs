@@ -70,6 +70,8 @@ pub(crate) struct StructuredKkt<B: SchurBackend> {
     pub(crate) work: Work,
     valid: bool,
     pub(crate) factor_ready: bool,
+    krylov_budget: usize,
+    accurate: bool,
 }
 
 impl<B: SchurBackend> StructuredKkt<B> {
@@ -90,6 +92,8 @@ impl<B: SchurBackend> StructuredKkt<B> {
             work: Work::new(n, eq),
             valid: true,
             factor_ready: false,
+            krylov_budget: 0,
+            accurate: true,
         })
     }
 
@@ -179,6 +183,7 @@ impl<B: SchurBackend> StructuredKkt<B> {
         let backend = &mut self.backend;
         let work = &mut self.work;
         Self::solve_once(backend, &self.rhs, &mut self.solution, work)?;
+        self.accurate = true;
         if !settings.iterative_refinement_enable {
             return Ok(());
         }
@@ -231,9 +236,41 @@ impl<B: SchurBackend> StructuredKkt<B> {
             std::mem::swap(&mut self.hv, &mut self.trial_hv);
             norm = next;
         }
+        let ir_norm = norm;
+        let mut krylov = 0usize;
+        let budget = self.krylov_budget;
+        if norm > tolerance && budget > 0 {
+            // Iterative refinement stalled: the factored Schur matrix is too
+            // far from the exact one in some directions. `self.error` may hold
+            // a rejected trial's residual, so recompute it for the solution.
+            work.h.copy_from_slice(&self.hv);
+            norm = Self::residual_with_congruence(
+                backend,
+                &self.rhs,
+                &self.solution,
+                &mut self.error,
+                work,
+            )?;
+            let (next, its) = fgmres(
+                backend,
+                work,
+                &self.rhs,
+                &mut self.solution,
+                &mut self.hv,
+                &mut self.error,
+                &mut self.trial,
+                &mut self.trial_hv,
+                norm,
+                tolerance,
+                budget,
+            )?;
+            norm = next;
+            krylov = its;
+        }
+        self.accurate = norm <= tolerance;
         if log {
             eprintln!(
-                "HF_IR b {normb:.3e} tol {tolerance:.3e} r0 {first:.3e} r {norm:.3e} steps {steps}"
+                "HF_IR b {normb:.3e} tol {tolerance:.3e} r0 {first:.3e} r {ir_norm:.3e} steps {steps} gmres {krylov} r {norm:.3e}"
             );
         }
         // Match upstream's finite-result convention; original-data acceptance
@@ -243,6 +280,14 @@ impl<B: SchurBackend> StructuredKkt<B> {
 }
 
 impl<B: SchurBackend> KktSolver for StructuredKkt<B> {
+    fn set_krylov_budget(&mut self, iterations: usize) {
+        self.krylov_budget = iterations;
+    }
+
+    fn last_solve_accurate(&self) -> bool {
+        self.accurate
+    }
+
     fn use_affine_slack_recovery(&self) -> bool {
         self.backend.use_affine_slack_recovery()
     }
@@ -301,4 +346,153 @@ impl Drop for Guard {
     fn drop(&mut self) {
         crate::prof::add(self.0, self.1);
     }
+}
+
+/// Krylov vectors kept per FGMRES cycle.
+const GMRES_RESTART: usize = 30;
+
+fn gmres_log() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_IR_LOG").is_ok_and(|v| v == "2"))
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Flexible GMRES on the exact structured operator, right-preconditioned by
+/// the factored Schur elimination (`solve_once`), started from `solution`
+/// with residual `error` (`rhs - K solution`, inf-norm `norm`).
+///
+/// Plain refinement contracts the error by the distance of the preconditioned
+/// operator from the identity and stalls once some of its eigenvalues are far
+/// from 1: near the end of a degenerate SDP the Schur matrix has a near-null
+/// space below its rounding error, and a regularized factor maps those
+/// directions to `lambda / delta`. FGMRES still converges there. A cycle's
+/// update is kept only if it lowers the true residual, which bounds the
+/// accuracy by the rounding of the operator itself. Returns the final
+/// inf-norm residual and the iterations used.
+#[allow(clippy::too_many_arguments)]
+fn fgmres<B: SchurBackend>(
+    backend: &mut B,
+    work: &mut Work,
+    rhs: &[f64],
+    solution: &mut Vec<f64>,
+    hv: &mut Vec<f64>,
+    error: &mut [f64],
+    trial: &mut Vec<f64>,
+    trial_hv: &mut Vec<f64>,
+    mut norm: f64,
+    tolerance: f64,
+    budget: usize,
+) -> Result<(f64, usize)> {
+    let size = rhs.len();
+    let restart = budget.min(GMRES_RESTART);
+    let zeros = vec![0.0; size];
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(restart + 1);
+    let mut precond: Vec<Vec<f64>> = Vec::with_capacity(restart);
+    let mut hprecond: Vec<Vec<f64>> = Vec::with_capacity(restart);
+    let mut used = 0usize;
+    while used < budget && norm > tolerance {
+        let beta = dot(error, error).sqrt();
+        if !(beta.is_finite() && beta > 0.0) {
+            break;
+        }
+        basis.clear();
+        precond.clear();
+        hprecond.clear();
+        basis.push(error.iter().map(|v| v / beta).collect());
+        // hess[j] is column j of the Hessenberg matrix (length restart + 1).
+        let mut hess: Vec<Vec<f64>> = Vec::with_capacity(restart);
+        let (mut cs, mut sn) = (vec![0.0; restart], vec![0.0; restart]);
+        let mut g = vec![0.0; restart + 1];
+        g[0] = beta;
+        let cycle = restart.min(budget - used);
+        for j in 0..cycle {
+            let mut z = vec![0.0; size];
+            StructuredKkt::<B>::solve_once(backend, &basis[j], &mut z, work)?;
+            let hz = work.h.clone();
+            let mut w = vec![0.0; size];
+            // `solve_once` leaves `work.h = H z_v`; K z = -(0 - K z).
+            StructuredKkt::<B>::residual_with_congruence(backend, &zeros, &z, &mut w, work)?;
+            for v in &mut w {
+                *v = -*v;
+            }
+            let mut col = vec![0.0; restart + 1];
+            for _ in 0..2 {
+                for (i, vi) in basis.iter().enumerate() {
+                    let h = dot(&w, vi);
+                    col[i] += h;
+                    for (wk, &vk) in w.iter_mut().zip(vi) {
+                        *wk -= h * vk;
+                    }
+                }
+            }
+            let hn = dot(&w, &w).sqrt();
+            col[j + 1] = hn;
+            for i in 0..j {
+                let t = cs[i] * col[i] + sn[i] * col[i + 1];
+                col[i + 1] = -sn[i] * col[i] + cs[i] * col[i + 1];
+                col[i] = t;
+            }
+            let r = col[j].hypot(col[j + 1]);
+            let (c, s) = if r > 0.0 {
+                (col[j] / r, col[j + 1] / r)
+            } else {
+                (1.0, 0.0)
+            };
+            cs[j] = c;
+            sn[j] = s;
+            col[j] = r;
+            col[j + 1] = 0.0;
+            g[j + 1] = -s * g[j];
+            g[j] *= c;
+            hess.push(col);
+            precond.push(z);
+            hprecond.push(hz);
+            used += 1;
+            if gmres_log() {
+                eprintln!("HF_GM j {j} est {:.3e}", g[j + 1].abs());
+            }
+            if g[j + 1].abs() <= 0.5 * tolerance || hn.is_nan() || hn <= f64::EPSILON * beta {
+                break;
+            }
+            basis.push(w.iter().map(|v| v / hn).collect());
+        }
+        let k = hess.len();
+        let mut y = vec![0.0; k];
+        for i in (0..k).rev() {
+            let mut acc = g[i];
+            for (l, yl) in y.iter().enumerate().skip(i + 1) {
+                acc -= hess[l][i] * yl;
+            }
+            y[i] = acc / hess[i][i];
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            break;
+        }
+        trial.copy_from_slice(solution);
+        trial_hv.copy_from_slice(hv);
+        for ((yi, z), hz) in y.iter().zip(&precond).zip(&hprecond) {
+            for (t, &zk) in trial.iter_mut().zip(z) {
+                *t += yi * zk;
+            }
+            for (t, &hk) in trial_hv.iter_mut().zip(hz) {
+                *t += yi * hk;
+            }
+        }
+        work.h.copy_from_slice(trial_hv);
+        let next = StructuredKkt::<B>::residual_with_congruence(backend, rhs, trial, error, work)?;
+        if gmres_log() {
+            eprintln!("HF_GM cycle true {next:.3e} from {norm:.3e}");
+        }
+        if next.is_nan() || next >= norm {
+            break;
+        }
+        std::mem::swap(solution, trial);
+        std::mem::swap(hv, trial_hv);
+        norm = next;
+    }
+    Ok((norm, used))
 }

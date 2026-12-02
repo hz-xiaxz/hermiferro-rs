@@ -30,8 +30,11 @@ use crate::{Error, Result};
 /// Pivots of the scaled `M_s` at or below this are pinned.
 pub(crate) const DEFAULT_PIN_EPS: f64 = 1e-11;
 /// Diagonal shifts tried, in order, by a regularized factorization (unit
-/// diagonal scale).
-const REG_LADDER: [f64; 3] = [1e-14, 1e-12, 1e-10];
+/// diagonal scale). The fine steps matter: on the b16 upper-bound model in
+/// the index basis, 1e-14 fails and 3e-14 works, while the next rung of the
+/// earlier ladder (1e-12) left the Krylov stage short and the objective 1.4e-5
+/// off (8.6e-7 with this ladder).
+pub(crate) const REG_LADDER: [f64; 8] = [1e-14, 2e-14, 4e-14, 1e-13, 3e-13, 1e-12, 1e-11, 1e-10];
 /// Diagonal added to a pinned row of the scaled `M_s` (unit diagonal scale).
 const PIN_DELTA: f64 = 1.0;
 
@@ -182,20 +185,20 @@ impl SplitSchur {
             let t_factor = std::time::Instant::now();
             let mut added = 0.0;
             let mut ok = None;
-            // Same shift as the dense Schur factor: delta * max(diag M) on every
-            // row of M, i.e. delta * max(d) / d_j on the unit diagonal. (delta on
-            // the unit diagonal alone, a far smaller shift on the rows with a
-            // small diagonal, left pw_P3_n stalling at mu ~ 2e-7.)
-            let max_d = self
-                .dinv
-                .iter()
-                .fold(0.0f64, |m, &v| m.max((v * v).recip()));
+            // delta on the unit diagonal, i.e. delta * M_jj on row j of M: the
+            // smallest relative change to every row. The Krylov stage of the
+            // structured refinement corrects the solves; the preconditioned
+            // eigenvalues of directions far below delta fall to lambda / delta, so
+            // a larger delta than the factor needs slows it down. (Before that
+            // stage, plain refinement could not correct the solves on pw_P3_n
+            // past mu ~ 2e-7 with this shift, and delta * max(diag M) on every
+            // row was used. That shift swamps the rows with a small diagonal and
+            // left the b16 upper-bound solves at residuals of 1e-6 to 1e-3.)
             for d in std::iter::once(start).chain(REG_LADDER.into_iter().filter(|&d| d > start)) {
                 let inc = d - added;
                 if inc != 0.0 {
                     for j in 0..eq {
-                        self.sparse
-                            .add_diag(j, inc * max_d * self.dinv[j] * self.dinv[j]);
+                        self.sparse.add_diag(j, inc);
                     }
                     added = d;
                 }
@@ -209,7 +212,7 @@ impl SplitSchur {
                 return Err(Error::new("regularized sparse Schur factor broke down"));
             };
             if d != start && crate::block_kkt::schur_log() {
-                eprintln!("HF_SCHUR unsplit sparse factor regularized by {d:e} * max diag");
+                eprintln!("HF_SCHUR sparse factor regularized by {d:e} * diag");
             }
             self.reg_delta = Some(d);
             self.pinned = 0;

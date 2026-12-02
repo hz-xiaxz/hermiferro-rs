@@ -1003,6 +1003,38 @@ impl BlockKktBackend {
                         });
                         crate::prof::add(crate::prof::FACTOR, __t1);
                     }
+                } else if (factored.is_err() || st.split.pinned() > st.pin_limit)
+                    && st.split.dense.is_empty()
+                    && !st.split.is_regularized()
+                {
+                    // A split without dense columns is already the unsplit
+                    // pattern: regularize it in place instead of pinning, as
+                    // the unsplit factor above does.
+                    let pinned = st.split.pinned();
+                    st.split.set_regularized();
+                    if schur_log() {
+                        eprintln!(
+                            "HF_SCHUR regularizing the sparse factor: {pinned} pinned rows > {} or failed factor",
+                            st.pin_limit
+                        );
+                    }
+                    let __t0 = std::time::Instant::now();
+                    let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
+                    let assembled = self.assembler.assemble_sparse_parallel(
+                        &st.plan,
+                        &self.scaling,
+                        col_ptr,
+                        row_idx,
+                        values,
+                        threads,
+                    );
+                    crate::prof::add(crate::prof::ASSEMBLE, __t0);
+                    let __t1 = std::time::Instant::now();
+                    factored = assembled.and_then(|()| {
+                        st.split
+                            .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                    });
+                    crate::prof::add(crate::prof::FACTOR, __t1);
                 }
                 if schur_log() {
                     let t = st.split.timings;
@@ -1175,10 +1207,11 @@ impl SchurBackend for BlockKktBackend {
 /// lose definiteness to rounding (pw_P3_n, iteration 39 at mu = 1e-6: "matrix
 /// is not positive definite"), which used to stop the IPM with a numerical
 /// error well short of the requested accuracy. Then the matrix is assembled
-/// again with `delta * max(diag)` added to its diagonal, for delta = 1e-14,
-/// 1e-12, 1e-10 in turn, and refinement against the original KKT operator
-/// corrects the regularized solves. The delta that worked is kept in `delta`
-/// and applied up front at later refreshes, which then need one assembly.
+/// again with `delta * M_jj` added to each diagonal entry, for delta from the
+/// sparse factor's ladder in turn, and the refinement (with its Krylov stage)
+/// against the original KKT operator corrects the regularized solves. The
+/// delta that worked is kept in `delta` and applied up front at later
+/// refreshes, which then need one assembly.
 fn factor_dense_schur(
     assembler: &SparseSchur,
     scaling: &PsdBlockDiagonal,
@@ -1186,15 +1219,13 @@ fn factor_dense_schur(
     threads: usize,
     delta: &mut f64,
 ) -> Result<SpdFactor> {
-    const LADDER: [f64; 3] = [1e-14, 1e-12, 1e-10];
     fn regularize(schur: &mut Matrix, delta: f64) -> bool {
         let eq = schur.nrows();
-        let dmax = (0..eq).map(|j| schur[(j, j)]).fold(0.0, f64::max);
-        if !(dmax.is_finite() && dmax > 0.0) {
+        if !(0..eq).all(|j| schur[(j, j)].is_finite() && schur[(j, j)] > 0.0) {
             return false;
         }
         for j in 0..eq {
-            schur[(j, j)] += delta * dmax;
+            schur[(j, j)] *= 1.0 + delta;
         }
         true
     }
@@ -1207,7 +1238,10 @@ fn factor_dense_schur(
         Ok(factor) => return Ok(factor),
         Err(error) => error,
     };
-    for &d in LADDER.iter().filter(|&&d| d > first) {
+    for &d in crate::schur_split::REG_LADDER
+        .iter()
+        .filter(|&&d| d > first)
+    {
         let mut schur = Matrix::zeros(eq, eq);
         assembler.assemble_blocks_lower_parallel_into(scaling, &mut schur, threads)?;
         if !regularize(&mut schur, d) {
@@ -1215,7 +1249,7 @@ fn factor_dense_schur(
         }
         if let Ok(factor) = SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
             if schur_log() {
-                eprintln!("HF_SCHUR dense factor regularized by {d:.0e} * max diag");
+                eprintln!("HF_SCHUR dense factor regularized by {d:.0e} * diag");
             }
             *delta = d;
             return Ok(factor);
@@ -1994,6 +2028,45 @@ mod tests {
         );
         assert!(after < 1e-10);
         assert_real_kkt_residual(&data, &mut cones, &rhs, &x, &z);
+    }
+
+    #[test]
+    fn krylov_stage_finishes_a_solve_where_refinement_stalls() {
+        // A factor of 3 M contracts the refinement error only by 2/3 per step,
+        // below the stop ratio, so refinement gives up after one step.
+        let (mut solver, cones, mut settings, data) = real_scaling_fixture();
+        settings.iterative_refinement_enable = true;
+        settings.iterative_refinement_abstol = 1e-12;
+        settings.iterative_refinement_reltol = 1e-12;
+        settings.iterative_refinement_max_iter = 8;
+        settings.iterative_refinement_stop_ratio = 2.;
+        assert!(solver.update(&cones, &settings));
+        let rhs: Vec<f64> = (0..data.n + data.m)
+            .map(|i| ((i * 11 % 29) as f64 - 14.) / 3.)
+            .collect();
+        solver.set_rhs(&rhs[..data.n], &rhs[data.n..]);
+        install_inexact_factor(&mut solver, 3.0);
+        let residual = |solver: &mut BlockKkt| {
+            BlockKkt::residual(
+                &mut solver.backend,
+                &solver.rhs,
+                &solver.solution,
+                &mut solver.error,
+                &mut solver.work,
+            )
+            .unwrap()
+        };
+        let mut x = vec![0.; data.n];
+        let mut z = vec![0.; data.m];
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        let stalled = residual(&mut solver);
+        assert!(stalled > 1e-3, "refinement alone reached {stalled}");
+        assert!(!solver.last_solve_accurate());
+        solver.set_krylov_budget(10);
+        assert!(solver.solve(Some(&mut x), Some(&mut z), &settings));
+        let finished = residual(&mut solver);
+        assert!(finished < 1e-10, "Krylov stage reached {finished}");
+        assert!(solver.last_solve_accurate());
     }
 
     #[test]

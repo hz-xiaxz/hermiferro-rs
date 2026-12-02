@@ -90,6 +90,57 @@ pub(crate) trait KktSolver: Send + Sync {
     fn use_affine_slack_recovery(&self) -> bool {
         false
     }
+    /// Krylov (FGMRES) iterations the next solves may spend after iterative
+    /// refinement stalls. Solvers without a Krylov stage ignore it.
+    fn set_krylov_budget(&mut self, _iterations: usize) {}
+    /// Whether the last solve met the refinement tolerance.
+    fn last_solve_accurate(&self) -> bool {
+        true
+    }
+}
+
+/// Which IPM solve a KKT solve belongs to; sets its Krylov budget.
+///
+/// Near the end of a degenerate SDP the factored Schur matrix is too far from
+/// the exact one in some directions (it can even need a diagonal shift to
+/// factor), and iterative refinement stalls at residuals far above its
+/// tolerance. Those residuals enter the step and pile up in the iterate's
+/// primal residual along directions later steps can hardly correct. On the b16
+/// upper-bound model the stalled solves left the objective 4e-5 off MOSEK's
+/// 1e-10 reference with negative eigenvalues in Z.
+///
+/// Only the solves whose residuals end up in the iterate get the Krylov stage:
+/// the constant right-hand side, and the step itself, solved once more as the
+/// sum of the combined right-hand side and its accepted correctors when one
+/// of those parts missed the tolerance (the step is linear in them). The
+/// affine predictor, the combined solve and the correctors only steer the
+/// step and keep plain refinement, so the iterates are unchanged wherever
+/// refinement converges.
+#[derive(Clone, Copy)]
+enum SolveKind {
+    /// The constant right-hand side `[-q; b]`, which enters every step.
+    Constant,
+    /// The affine predictor (centering parameter, second-order term).
+    Affine,
+    /// The combined step and Gondzio correctors, before the final solve.
+    Steering,
+    /// The combined step plus its accepted correctors as one right-hand side.
+    Final,
+}
+
+/// FGMRES iterations for the solves that end up in the iterate. With 30 the
+/// b16 upper-bound objective is 3.6e-7 (struct basis) / 8.6e-7 (index basis)
+/// off MOSEK's 1e-10 reference. In the sweep, 20 left the index basis at
+/// 1.8e-6, and 40 gave 6.9e-7 for about 20% more Schur solves.
+const KRYLOV_ITERS: usize = 30;
+
+impl SolveKind {
+    fn krylov_budget(self) -> usize {
+        match self {
+            SolveKind::Constant | SolveKind::Final => KRYLOV_ITERS,
+            SolveKind::Affine | SolveKind::Steering => 0,
+        }
+    }
 }
 
 /// Configuration for the native HSD-IPM solver.
@@ -809,6 +860,14 @@ struct KktSystem {
 }
 
 impl KktSystem {
+    fn set_kind(&mut self, kind: SolveKind) {
+        self.solver.set_krylov_budget(kind.krylov_budget());
+    }
+
+    fn accurate(&self) -> bool {
+        self.solver.last_solve_accurate()
+    }
+
     fn new(n: usize, m: usize, solver: Box<dyn KktSolver>) -> Self {
         let affine_slack_recovery = solver.use_affine_slack_recovery();
         let unregularized = solver.linear_solver_info().name != "qdldl";
@@ -1132,6 +1191,15 @@ impl IpmSolver {
                 ..self.settings.clone()
             }
         };
+        // The combined step plus accepted correctors as one right-hand side,
+        // and its solution, for the final accurate solve.
+        let final_budget = SolveKind::Final.krylov_budget();
+        let mut final_bufs = (final_budget > 0).then(|| {
+            (
+                Variables::new(self.data.n, self.data.m),
+                Variables::new(self.data.n, self.data.m),
+            )
+        });
         let mut gondzio_bufs = (max_corr > 0).then(|| {
             (
                 Variables::new(self.data.n, self.data.m),
@@ -1153,6 +1221,7 @@ impl IpmSolver {
 
         // Symmetric-cone initialization at identity scaling.
         self.cones.set_identity_scaling();
+        self.kkt.solver.set_krylov_budget(0);
         let init_ok = self.kkt.update(&self.data, &mut self.cones, &self.settings)
             && self
                 .kkt
@@ -1323,7 +1392,9 @@ impl IpmSolver {
 
             iter += 1;
 
+            self.kkt.set_kind(SolveKind::Constant);
             let mut kkt_ok = self.kkt.update(&self.data, &mut self.cones, &self.settings);
+            self.kkt.set_kind(SolveKind::Affine);
 
             let __t = Instant::now();
             self.step_rhs
@@ -1370,6 +1441,7 @@ impl IpmSolver {
                 );
                 crate::prof::add(crate::prof::RHS, __t);
 
+                self.kkt.set_kind(SolveKind::Steering);
                 kkt_ok = self.kkt.solve(
                     &mut self.step_lhs,
                     &self.step_rhs,
@@ -1379,6 +1451,10 @@ impl IpmSolver {
                     StepDirection::Combined,
                     &self.settings,
                 );
+            }
+            let mut need_final = kkt_ok && !self.kkt.accurate();
+            if let Some((rhs_total, _)) = final_bufs.as_mut() {
+                rhs_total.copy_from(&self.step_rhs);
             }
 
             if !kkt_ok {
@@ -1453,6 +1529,10 @@ impl IpmSolver {
                         StepDirection::Affine,
                     );
                     if alpha_cand.is_finite() && alpha_cand >= alpha + 0.10 * delta_a {
+                        need_final |= !self.kkt.accurate();
+                        if let Some((rhs_total, _)) = final_bufs.as_mut() {
+                            rhs_total.add_step(corr_rhs, 1.0);
+                        }
                         self.step_lhs.copy_from(trial_step);
                         alpha = alpha_cand;
                         if alpha >= 0.99 {
@@ -1464,6 +1544,33 @@ impl IpmSolver {
                 }
             }
             crate::prof::add(crate::prof::GONDZIO, __tg);
+            // A solve that missed the refinement tolerance leaves its residual
+            // in the step and hence in the next iterate. Solve the whole step
+            // once more with the Krylov stage instead of refining each part:
+            // the step is linear in its right-hand sides.
+            if need_final && let Some((rhs_total, final_lhs)) = final_bufs.as_mut() {
+                self.kkt.set_kind(SolveKind::Final);
+                if self.kkt.solve(
+                    final_lhs,
+                    rhs_total,
+                    &self.data,
+                    &self.variables,
+                    &mut self.cones,
+                    StepDirection::Combined,
+                    &self.settings,
+                ) {
+                    let a = self.variables.calc_step_length(
+                        final_lhs,
+                        &mut self.cones,
+                        &self.settings,
+                        StepDirection::Affine,
+                    );
+                    if a.is_finite() && a > 0.0 {
+                        self.step_lhs.copy_from(final_lhs);
+                        alpha = a;
+                    }
+                }
+            }
             alpha *= self.settings.max_step_fraction;
             if !alpha.is_finite() || alpha <= self.settings.min_terminate_step_length.max(0.0) {
                 alpha = 0.0;
