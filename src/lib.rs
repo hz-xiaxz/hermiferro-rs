@@ -6,6 +6,7 @@ pub mod engine;
 #[cfg(feature = "ffi")]
 pub mod ffi;
 pub mod general;
+mod heap;
 mod hermitian_kkt;
 pub mod ipm;
 #[cfg(feature = "native-lapack")]

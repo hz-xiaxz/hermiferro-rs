@@ -749,6 +749,10 @@ impl BlockKktBackend {
         for (&r, &v) in layout.f_csc.index.iter().zip(&layout.f_csc.value) {
             identity_diag[r] += v * v;
         }
+        if crate::heap::trim_level() >= 1 {
+            crate::heap::trim();
+            crate::prof::mark("setup:trim_done");
+        }
         Ok(Self {
             layout,
             scaling,
@@ -762,30 +766,8 @@ impl BlockKktBackend {
     }
 }
 
-impl SchurBackend for BlockKktBackend {
-    fn dims(&self) -> (usize, usize) {
-        (self.layout.n, self.layout.eq)
-    }
-
-    fn diagonal(&self) -> &[f64] {
-        &self.layout.d
-    }
-
-    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
-        self.layout.f_mul(x, out, self.threads);
-    }
-
-    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
-        self.layout.ft_mul(y, out, self.threads);
-    }
-
-    fn use_affine_slack_recovery(&self) -> bool {
-        // Exact Gram selector rows recover slack without amplifying roundoff
-        // through the ill-conditioned cone scaling near an SDP boundary.
-        true
-    }
-
-    fn refresh(&mut self, cones: &CompositeCone) -> Result<()> {
+impl BlockKktBackend {
+    fn refresh_storage(&mut self, cones: &CompositeCone) -> Result<()> {
         // Invalidate before any scaling or assembly operation can fail. The
         // old factor's allocation is safe to overwrite because refinement uses
         // the sparse original KKT operator, not the assembled Schur matrix.
@@ -977,6 +959,38 @@ impl SchurBackend for BlockKktBackend {
             }
         }
         Ok(())
+    }
+}
+
+impl SchurBackend for BlockKktBackend {
+    fn dims(&self) -> (usize, usize) {
+        (self.layout.n, self.layout.eq)
+    }
+
+    fn diagonal(&self) -> &[f64] {
+        &self.layout.d
+    }
+
+    fn f_mul(&self, x: &[f64], out: &mut [f64]) {
+        self.layout.f_mul(x, out, self.threads);
+    }
+
+    fn ft_mul(&self, y: &[f64], out: &mut [f64]) {
+        self.layout.ft_mul(y, out, self.threads);
+    }
+
+    fn use_affine_slack_recovery(&self) -> bool {
+        // Exact Gram selector rows recover slack without amplifying roundoff
+        // through the ill-conditioned cone scaling near an SDP boundary.
+        true
+    }
+
+    fn refresh(&mut self, cones: &CompositeCone) -> Result<()> {
+        let result = self.refresh_storage(cones);
+        if crate::heap::trim_level() >= 2 {
+            crate::heap::trim();
+        }
+        result
     }
 
     fn solve_schur_in_place(&self, rhs: &mut Matrix) -> Result<()> {
