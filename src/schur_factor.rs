@@ -440,16 +440,25 @@ impl SparseSchurSolver {
     }
 
     /// Scales the assembled matrix symmetrically, `A <- diag(s) A diag(s)`.
-    pub(crate) fn scale_symmetric(&mut self, s: &[f64]) {
+    pub(crate) fn scale_symmetric(&mut self, s: &[f64], threads: usize) {
         self.factored = false;
         let col_ptr = self.symbolic_a.col_ptr();
         let row_idx = self.symbolic_a.row_idx();
-        for j in 0..self.eq {
-            let sj = s[j];
-            for t in col_ptr[j]..col_ptr[j + 1] {
-                self.values[t] *= s[row_idx[t]] * sj;
+        // Value ranges cut across columns; each entry gets the same product.
+        crate::parallel::for_chunks_mut(&mut self.values, threads, |off, vals| {
+            let end = off + vals.len();
+            let mut j = col_ptr.partition_point(|&p| p <= off) - 1;
+            let mut t = off;
+            while t < end {
+                let stop = col_ptr[j + 1].min(end);
+                let sj = s[j];
+                for tt in t..stop {
+                    vals[tt - off] *= s[row_idx[tt]] * sj;
+                }
+                t = stop;
+                j += 1;
             }
-        }
+        });
     }
 
     /// Numeric LLT (thread team of `threads` members for the dense supernode
@@ -467,7 +476,9 @@ impl SparseSchurSolver {
         eps: f64,
     ) -> Result<std::result::Result<Vec<usize>, usize>> {
         self.factored = false;
-        finite(&self.values, "sparse Schur matrix")?;
+        if !crate::parallel::all_finite(&self.values, threads) {
+            return Err(Error::new("sparse Schur matrix must be finite"));
+        }
         if threads > 1 && tree_enabled() && !self.nested_dissection {
             if self.tree.as_ref().is_none_or(|t| t.threads != threads) {
                 self.tree =
@@ -518,7 +529,9 @@ impl SparseSchurSolver {
         if let Err(LltError::NonPositivePivot { index }) = outcome {
             return Ok(Err(to_original(index)));
         }
-        finite(&self.numeric, "sparse Schur Cholesky factor")?;
+        if !crate::parallel::all_finite(&self.numeric, threads) {
+            return Err(Error::new("sparse Schur Cholesky factor must be finite"));
+        }
         let cut = eps.sqrt();
         let mut small = Vec::new();
         match self.symbolic_llt.raw() {

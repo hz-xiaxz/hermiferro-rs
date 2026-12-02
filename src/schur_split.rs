@@ -144,7 +144,7 @@ impl SplitSchur {
             }
             self.dinv[j] = 1.0 / d.sqrt();
         }
-        self.sparse.scale_symmetric(&self.dinv);
+        self.sparse.scale_symmetric(&self.dinv, threads);
         for (rows, vals) in self.v_rows.iter().zip(&mut self.v_vals) {
             for (&r, v) in rows.iter().zip(vals.iter_mut()) {
                 *v *= self.dinv[r];

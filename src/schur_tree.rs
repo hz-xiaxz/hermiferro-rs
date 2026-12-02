@@ -252,6 +252,37 @@ impl TreePlan {
         }
     }
 
+    /// `init` for a top supernode, split over `workers`: zero by value
+    /// ranges, then scatter by entry ranges. Every entry of `A` has its own
+    /// destination, so the result does not depend on the split.
+    unsafe fn init_par(&self, s: usize, values: &[f64], l: Ptr, workers: usize) {
+        let len = self.val_ptr[s + 1] - self.val_ptr[s];
+        let ls = unsafe { std::slice::from_raw_parts_mut(l.0.add(self.val_ptr[s]), len) };
+        crate::parallel::for_chunks_mut(ls, workers, |_, c| c.fill(0.0));
+        let (lo, hi) = (self.a_ptr[s], self.a_ptr[s + 1]);
+        let parts = workers.min((hi - lo) / (1 << 16)).max(1);
+        if parts <= 1 {
+            for t in lo..hi {
+                ls[self.a_dst[t]] += values[self.a_src[t]];
+            }
+            return;
+        }
+        let base = Ptr(ls.as_mut_ptr());
+        let base = &base;
+        let chunk = (hi - lo).div_ceil(parts);
+        std::thread::scope(|scope| {
+            for p in 0..parts {
+                let (a, b) = (lo + p * chunk, (lo + (p + 1) * chunk).min(hi));
+                scope.spawn(move || {
+                    for t in a..b {
+                        // SAFETY: destinations are distinct and inside supernode `s`.
+                        unsafe { *base.0.add(self.a_dst[t]) += values[self.a_src[t]] };
+                    }
+                });
+            }
+        });
+    }
+
     fn set_local(&self, s: usize, g2l: &mut [usize]) {
         let ncols = self.begin[s + 1] - self.begin[s];
         for (i, &r) in self.pattern(s).iter().enumerate() {
@@ -450,7 +481,7 @@ impl TreePlan {
             }
             let (ncols, nrows) = self.dims(s);
             unsafe {
-                self.init(s, values, l);
+                self.init_par(s, values, l, workers);
                 self.set_local(s, &mut g2l);
             }
             let t_u = std::time::Instant::now();

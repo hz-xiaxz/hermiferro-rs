@@ -95,3 +95,78 @@ pub(crate) fn dense_columns(
         Ok(())
     })
 }
+
+/// Minimum slice length per worker for the memory-bound passes below.
+const PAR_PASS_MIN: usize = 1 << 18;
+
+fn pass_workers(len: usize, threads: usize) -> usize {
+    worker_count(threads).min(len / PAR_PASS_MIN).max(1)
+}
+
+/// Whether every value is finite, checked by up to `threads` workers.
+pub(crate) fn all_finite(values: &[f64], threads: usize) -> bool {
+    let workers = pass_workers(values.len(), threads);
+    if workers <= 1 {
+        return values.iter().all(|v| v.is_finite());
+    }
+    let chunk = values.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = values
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || c.iter().all(|v| v.is_finite())))
+            .collect();
+        handles
+            .into_iter()
+            .all(|h| h.join().expect("finite-check worker panicked"))
+    })
+}
+
+/// Runs `f(offset, chunk)` on disjoint chunks of `values` with up to
+/// `threads` workers. Each element is touched by exactly one call, so the
+/// result does not depend on the thread count.
+pub(crate) fn for_chunks_mut(
+    values: &mut [f64],
+    threads: usize,
+    f: impl Fn(usize, &mut [f64]) + Sync,
+) {
+    let workers = pass_workers(values.len(), threads);
+    if workers <= 1 {
+        f(0, values);
+        return;
+    }
+    let chunk = values.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|scope| {
+        for (i, c) in values.chunks_mut(chunk).enumerate() {
+            scope.spawn(move || f(i * chunk, c));
+        }
+    });
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_passes_match_serial_at_every_thread_count() {
+        let n = 3 * PAR_PASS_MIN + 17;
+        let base: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
+        let serial: Vec<f64> = base.iter().enumerate().map(|(i, v)| v * (i as f64 + 0.5)).collect();
+        for threads in [1, 2, 3, 5, 16] {
+            let mut v = base.clone();
+            for_chunks_mut(&mut v, threads, |off, c| {
+                for (k, x) in c.iter_mut().enumerate() {
+                    *x *= (off + k) as f64 + 0.5;
+                }
+            });
+            assert_eq!(v, serial, "threads={threads}");
+            assert!(all_finite(&v, threads));
+            let mut bad = v.clone();
+            bad[n - 1] = f64::NAN;
+            assert!(!all_finite(&bad, threads));
+            bad[n - 1] = 0.0;
+            bad[PAR_PASS_MIN + 3] = f64::INFINITY;
+            assert!(!all_finite(&bad, threads));
+        }
+    }
+}
