@@ -440,12 +440,11 @@ pub(crate) fn tree_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("HF_TREE").is_none_or(|v| v != "0"))
 }
 
-/// `HF_TREE_SOLVE=1` uses the tree-parallel solve with the tree factor. Off
-/// by default: on rusty genx it did not beat colmat's serial solve (slower
-/// with the per-call colmat team, equal without it).
+/// With the tree factor, single-RHS solves use the tree-parallel solve with
+/// the pipelined dense root. `HF_TREE_SOLVE=0` keeps colmat's serial solve.
 fn tree_solve_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE").is_none_or(|v| v != "0"))
 }
 
 /// Reusable sparse lower-triangle CSC buffer paired with its AMD-ordered Cholesky factor.
@@ -1176,6 +1175,8 @@ mod tree_tests {
             load(&mut s, &vals);
             assert!(s.factorize_checked(threads, 0.0).unwrap().is_ok());
             let tree = s.tree.as_ref().unwrap();
+            // The root is wide enough for the pipelined solves.
+            assert!(tree.widest_top() >= 512);
             let mut x = b.clone();
             tree.solve(&s.numeric, x.col_as_slice_mut(0));
             let mut again = b.clone();
@@ -1195,6 +1196,24 @@ mod tree_tests {
                 .zip(x.col_as_slice(0))
                 .fold(0.0f64, |a, (p, q)| a.max((p - q).abs()));
             assert!(err <= 1e-11 * scale, "threads {threads}: solve diff {err}");
+            // Every supernode pipelined, with narrow panels, so that panels
+            // outnumber workers and supernodes have rows below.
+            for nb in [1, 3, 8, 64] {
+                s.tree.as_mut().unwrap().pipeline_all(nb);
+                let mut y = b.clone();
+                let tree = s.tree.as_ref().unwrap();
+                tree.solve(&s.numeric, y.col_as_slice_mut(0));
+                let err = reference
+                    .col_as_slice(0)
+                    .iter()
+                    .zip(y.col_as_slice(0))
+                    .fold(0.0f64, |a, (p, q)| a.max((p - q).abs()));
+                assert!(
+                    err <= 1e-11 * scale,
+                    "threads {threads}, nb {nb}: solve diff {err}"
+                );
+            }
+            s.tree = None;
         }
         // An indefinite matrix: both report the same pivot.
         let (rows, mut vals) = grid(60, 0.5);

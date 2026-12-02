@@ -35,11 +35,31 @@ const PAR_MIN_FLOPS: f64 = 2e6;
 /// Diagonal blocks at least this wide use a colmat thread team.
 const TEAM_MIN_COLS: usize = 384;
 
-/// `HF_TREE_SOLVE_TEAM=0` solves the top supernodes serially (a colmat team
-/// is built per call, which costs more than a short solve gains).
-fn solve_team_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HF_TREE_SOLVE_TEAM").is_none_or(|v| v != "0"))
+/// Top supernodes at least this wide solve on the pool in a pipeline.
+const PIPE_MIN_COLS: usize = 512;
+
+/// Panel width of the pipelined solves.
+fn pipe_nb() -> usize {
+    static NB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NB.get_or_init(|| {
+        std::env::var("HF_PIPE_NB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128)
+    })
+}
+
+/// Spins, then yields, until `counter` reaches `at_least`.
+fn wait_for(counter: &std::sync::atomic::AtomicUsize, at_least: usize) {
+    let mut spins = 0u32;
+    while counter.load(std::sync::atomic::Ordering::Acquire) < at_least {
+        if spins < 4096 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub(crate) struct TreePlan {
@@ -68,6 +88,9 @@ pub(crate) struct TreePlan {
     top_row: Vec<bool>,
     /// Maximal low subtrees per solve worker (each task in increasing order).
     solve_tasks: Vec<Vec<Vec<usize>>>,
+    /// Panel width and minimum supernode width of the pipelined solves.
+    pipe_nb: usize,
+    pipe_min_cols: usize,
     /// Persistent workers for the solves' low phases (built on first use).
     pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
 }
@@ -267,6 +290,8 @@ impl TreePlan {
         Some(Self {
             fwd,
             top_row,
+            pipe_nb: pipe_nb(),
+            pipe_min_cols: PIPE_MIN_COLS,
             solve_tasks,
             pool: std::sync::OnceLock::new(),
             threads,
@@ -707,10 +732,240 @@ impl TreePlan {
         );
     }
 
+    /// Moves every supernode into the top phase and pipelines it with
+    /// `nb`-wide panels. Solves only: the factor must not reuse this plan.
+    #[cfg(test)]
+    pub(crate) fn pipeline_all(&mut self, nb: usize) {
+        self.pipe_nb = nb;
+        self.pipe_min_cols = 1;
+        self.top = vec![true; self.ns];
+        self.top_order = (0..self.ns).collect();
+        self.n_low = 0;
+        self.top_row = vec![true; self.n];
+        for tasks in &mut self.solve_tasks {
+            tasks.clear();
+        }
+    }
+
+    /// Width of the widest top supernode.
+    #[cfg(test)]
+    pub(crate) fn widest_top(&self) -> usize {
+        self.top_order
+            .iter()
+            .map(|&s| self.begin[s + 1] - self.begin[s])
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// [`Self::forward`] of a wide supernode on every worker of `pool`.
+    ///
+    /// The diagonal block is cut into panels of `pipe_nb` columns. Row
+    /// blocks (the panels' rows, then the rows below in blocks) belong to
+    /// workers cyclically, and each worker applies the solved panels to its
+    /// own row blocks in panel order. The owner of panel `k + 1` applies
+    /// panel `k` to it first, solves it and publishes it; there is no barrier
+    /// between panels. Every row block receives the same updates in the same
+    /// order for a given worker count, so the result is deterministic.
+    unsafe fn forward_pipelined(&self, s: usize, l: *const f64, x: Ptr, pool: &rayon::ThreadPool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (ncols, nrows) = self.dims(s);
+        let below = nrows - ncols;
+        let nb = self.pipe_nb.max(1);
+        let panels = ncols.div_ceil(nb);
+        let below_nb = 4 * nb;
+        let blocks = panels + below.div_ceil(below_nb);
+        let rows = |b: usize| {
+            if b < panels {
+                b * nb..((b + 1) * nb).min(ncols)
+            } else {
+                let o = ncols + (b - panels) * below_nb;
+                o..(o + below_nb).min(nrows)
+            }
+        };
+        let workers = pool.current_num_threads();
+        let ls = unsafe { l.add(self.val_ptr[s]) } as usize;
+        let xs = unsafe { x.0.add(self.begin[s]) } as usize;
+        let mut acc = vec![0.0; below];
+        let accp = acc.as_mut_ptr() as usize;
+        let done = AtomicUsize::new(0);
+        let lmat = || unsafe {
+            MatRef::from_column_major_slice(
+                std::slice::from_raw_parts(ls as *const f64, nrows * ncols),
+                nrows,
+                ncols,
+            )
+        };
+        // Row block `b` minus panel `k` applied to the solved x of panel `k`.
+        let apply = |k: usize, b: usize| {
+            let (cols, r) = (rows(k), rows(b));
+            let xk =
+                unsafe { std::slice::from_raw_parts((xs as *mut f64).add(cols.start), cols.len()) };
+            let xk = MatRef::from_column_major_slice(xk, cols.len(), 1);
+            let block = lmat().submatrix(r.start, cols.start, r.len(), cols.len());
+            let (target, accum, alpha) = if b < panels {
+                (unsafe { (xs as *mut f64).add(r.start) }, Accum::Add, -1.0)
+            } else {
+                (
+                    unsafe { (accp as *mut f64).add(r.start - ncols) },
+                    Accum::Add,
+                    1.0,
+                )
+            };
+            let out = unsafe { std::slice::from_raw_parts_mut(target, r.len()) };
+            colmat::linalg::matmul::matmul(
+                MatMut::from_column_major_slice_mut(out, r.len(), 1),
+                accum,
+                block,
+                xk,
+                alpha,
+                Par::Seq,
+            );
+        };
+        let solve = |k: usize| {
+            let r = rows(k);
+            let diag = lmat().submatrix(r.start, r.start, r.len(), r.len());
+            let out =
+                unsafe { std::slice::from_raw_parts_mut((xs as *mut f64).add(r.start), r.len()) };
+            colmat::linalg::triangular_solve::solve_lower_triangular_in_place(
+                diag,
+                MatMut::from_column_major_slice_mut(out, r.len(), 1),
+                Par::Seq,
+            );
+            done.store(k + 1, Ordering::Release);
+        };
+        pool.scope(|scope| {
+            for w in 0..workers {
+                let (apply, solve, done) = (&apply, &solve, &done);
+                scope.spawn(move |_| {
+                    if w == 0 {
+                        solve(0);
+                    }
+                    for k in 0..panels {
+                        wait_for(done, k + 1);
+                        let next = k + 1;
+                        if next < panels && next % workers == w {
+                            apply(k, next);
+                            solve(next);
+                        }
+                        let ahead = next < panels && next % workers == w;
+                        // Own blocks after `k`, but `next` when done above.
+                        let mut b = k + 1;
+                        b += (w + workers - b % workers) % workers;
+                        while b < blocks {
+                            if !(ahead && b == next) {
+                                apply(k, b);
+                            }
+                            b += workers;
+                        }
+                    }
+                });
+            }
+        });
+        for (&r, &v) in self.pattern(s).iter().zip(&acc) {
+            unsafe { *x.0.add(r) -= v };
+        }
+    }
+
+    /// [`Self::backward`] of a wide supernode on every worker of `pool`.
+    ///
+    /// Column panels belong to workers cyclically. Each worker first
+    /// subtracts the rows below from its panels, then applies the solved
+    /// panels, last to first, to its own earlier panels; the owner of panel
+    /// `j - 1` applies panel `j` to it first, solves it and publishes it.
+    unsafe fn backward_pipelined(&self, s: usize, l: *const f64, x: Ptr, pool: &rayon::ThreadPool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (ncols, nrows) = self.dims(s);
+        let below = nrows - ncols;
+        let nb = self.pipe_nb.max(1);
+        let panels = ncols.div_ceil(nb);
+        let cols = |k: usize| k * nb..((k + 1) * nb).min(ncols);
+        let workers = pool.current_num_threads();
+        let ls = unsafe { l.add(self.val_ptr[s]) } as usize;
+        let xs = unsafe { x.0.add(self.begin[s]) } as usize;
+        let gathered: Vec<f64> = self
+            .pattern(s)
+            .iter()
+            .map(|&r| unsafe { *x.0.add(r) })
+            .collect();
+        // Number of panels solved, counted from the last.
+        let done = AtomicUsize::new(0);
+        let lmat = || unsafe {
+            MatRef::from_column_major_slice(
+                std::slice::from_raw_parts(ls as *const f64, nrows * ncols),
+                nrows,
+                ncols,
+            )
+        };
+        let xk_mut = |k: usize| {
+            let c = cols(k);
+            unsafe { std::slice::from_raw_parts_mut((xs as *mut f64).add(c.start), c.len()) }
+        };
+        // x of panel `k` minus (rows `r` of its columns)ᵀ times `v`.
+        let sub = |k: usize, r: std::ops::Range<usize>, v: &[f64]| {
+            let c = cols(k);
+            let out = xk_mut(k);
+            colmat::linalg::matmul::matmul(
+                MatMut::from_column_major_slice_mut(out, c.len(), 1),
+                Accum::Add,
+                lmat()
+                    .submatrix(r.start, c.start, r.len(), c.len())
+                    .transpose(),
+                MatRef::from_column_major_slice(v, r.len(), 1),
+                -1.0,
+                Par::Seq,
+            );
+        };
+        let solve = |k: usize| {
+            let c = cols(k);
+            let diag = lmat().submatrix(c.start, c.start, c.len(), c.len());
+            colmat::linalg::triangular_solve::solve_upper_triangular_in_place(
+                diag.transpose(),
+                MatMut::from_column_major_slice_mut(xk_mut(k), c.len(), 1),
+                Par::Seq,
+            );
+            done.store(panels - k, Ordering::Release);
+        };
+        let gathered = &gathered;
+        pool.scope(|scope| {
+            for w in 0..workers {
+                let (sub, solve, done) = (&sub, &solve, &done);
+                scope.spawn(move |_| {
+                    let mut k = w;
+                    while k < panels && below > 0 {
+                        sub(k, ncols..nrows, gathered);
+                        k += workers;
+                    }
+                    if (panels - 1) % workers == w {
+                        solve(panels - 1);
+                    }
+                    for j in (1..panels).rev() {
+                        wait_for(done, panels - j);
+                        let c = cols(j);
+                        let xj = unsafe {
+                            std::slice::from_raw_parts(
+                                (xs as *mut f64).add(c.start) as *const f64,
+                                c.len(),
+                            )
+                        };
+                        let prev = j - 1;
+                        if prev % workers == w {
+                            sub(prev, c.clone(), xj);
+                            solve(prev);
+                        }
+                        // Own panels below `prev`, largest first.
+                        for k in (w..prev).step_by(workers).rev() {
+                            sub(k, c.clone(), xj);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /// Solves `A x = b` in place with the factor in `l_values` (from
     /// `factor`). The low subtrees run in parallel and their contributions to
-    /// the top rows are subtracted in worker order; the top supernodes run on
-    /// a colmat team when wide. The result agrees with colmat's serial solve
+    /// the top rows are subtracted in worker order; wide top supernodes run in
+    /// a pipeline on the pool. The result agrees with colmat's serial solve
     /// to rounding (not bitwise) and is the same for a given thread count.
     pub(crate) fn solve(&self, l_values: &[f64], b: &mut [f64]) {
         let n = self.n;
@@ -764,24 +1019,20 @@ impl TreePlan {
                 }
             }
         }
-        let big = self
-            .top_order
-            .iter()
-            .any(|&s| self.begin[s + 1] - self.begin[s] >= TEAM_MIN_COLS);
-        let top = |mut par: Par| {
-            let l = l as *const f64;
-            let mut tmp = Vec::new();
-            for &s in &self.top_order {
-                unsafe { self.forward(s, l, x, None, &mut tmp, par.reborrow()) };
+        let l_ptr = l as *const f64;
+        let mut tmp = Vec::new();
+        let wide = |s: usize| self.begin[s + 1] - self.begin[s] >= self.pipe_min_cols;
+        for &s in &self.top_order {
+            match pool {
+                Some(pool) if wide(s) => unsafe { self.forward_pipelined(s, l_ptr, x, pool) },
+                _ => unsafe { self.forward(s, l_ptr, x, None, &mut tmp, Par::Seq) },
             }
-            for &s in self.top_order.iter().rev() {
-                unsafe { self.backward(s, l, x, &mut tmp, par.reborrow()) };
+        }
+        for &s in self.top_order.iter().rev() {
+            match pool {
+                Some(pool) if wide(s) => unsafe { self.backward_pipelined(s, l_ptr, x, pool) },
+                _ => unsafe { self.backward(s, l_ptr, x, &mut tmp, Par::Seq) },
             }
-        };
-        if big && workers > 1 && solve_team_enabled() {
-            colmat::team::with_team(workers, |par| top(par));
-        } else {
-            top(Par::Seq);
         }
         if self.n_low > 0 {
             each_worker(&|w| {
