@@ -323,8 +323,12 @@ pub(crate) struct SparseStorage {
 /// Default for `SparseStorage::pin_limit`. Pins grow late in the IPM as the
 /// split-off columns dominate rows of `M`; with many of them the Woodbury
 /// step cancels O(1) terms and refinement stalls (pw_P3_n: at most 19 pins
-/// while the split solve stays accurate, then 81, 258, 351, ...).
-const PIN_LIMIT: usize = 64;
+/// while the split solve stays accurate, then 81, 258, 351, ...). On
+/// pw_P2_n the split solve already loses accuracy at 17-49 pins (probe
+/// residual 2e-3 to 4e-2): the IPM crawls and stops 4e-5 off the optimum.
+/// With 16 it switches to dense there and ends within 3e-7; pw_P3_n is
+/// unchanged (its pins jump from 15 to 46 to 218 in the last iterations).
+const PIN_LIMIT: usize = 16;
 
 /// How the block Schur storage is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +681,8 @@ pub(crate) struct BlockKktBackend {
     identity_diag: Vec<f64>,
     identity_active: bool,
     threads: usize,
+    /// Diagonal regularization of the dense Schur factor, kept once needed.
+    dense_delta: f64,
 }
 
 impl BlockKktBackend {
@@ -765,6 +771,7 @@ impl BlockKktBackend {
             identity_diag,
             identity_active: false,
             threads: threads.max(1),
+            dense_delta: 0.0,
         })
     }
 }
@@ -858,6 +865,7 @@ impl BlockKktBackend {
                         &self.scaling,
                         schur,
                         self.threads,
+                        &mut self.dense_delta,
                     )?);
                 }
                 crate::prof::add(crate::prof::FACTOR, __t1);
@@ -876,6 +884,7 @@ impl BlockKktBackend {
                     &self.scaling,
                     schur,
                     threads,
+                    &mut self.dense_delta,
                 )?);
                 st.dense_active = true;
             }
@@ -961,6 +970,7 @@ impl BlockKktBackend {
                         &self.scaling,
                         schur,
                         threads,
+                        &mut self.dense_delta,
                     )?);
                     st.dense_active = true;
                     crate::prof::add(crate::prof::FACTOR, __t1);
@@ -1067,33 +1077,48 @@ impl SchurBackend for BlockKktBackend {
 /// is not positive definite"), which used to stop the IPM with a numerical
 /// error well short of the requested accuracy. Then the matrix is assembled
 /// again with `delta * max(diag)` added to its diagonal, for delta = 1e-14,
-/// 1e-12, 1e-10 in turn. Refinement against the original KKT operator
-/// corrects the regularized solves.
+/// 1e-12, 1e-10 in turn, and refinement against the original KKT operator
+/// corrects the regularized solves. The delta that worked is kept in `delta`
+/// and applied up front at later refreshes, which then need one assembly.
 fn factor_dense_schur(
     assembler: &SparseSchur,
     scaling: &PsdBlockDiagonal,
-    schur: Matrix,
+    mut schur: Matrix,
     threads: usize,
+    delta: &mut f64,
 ) -> Result<SpdFactor> {
-    let eq = schur.nrows();
-    let error = match SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
-        Ok(factor) => return Ok(factor),
-        Err(error) => error,
-    };
-    for delta in [1e-14, 1e-12, 1e-10] {
-        let mut schur = Matrix::zeros(eq, eq);
-        assembler.assemble_blocks_lower_parallel_into(scaling, &mut schur, threads)?;
+    const LADDER: [f64; 3] = [1e-14, 1e-12, 1e-10];
+    fn regularize(schur: &mut Matrix, delta: f64) -> bool {
+        let eq = schur.nrows();
         let dmax = (0..eq).map(|j| schur[(j, j)]).fold(0.0, f64::max);
         if !(dmax.is_finite() && dmax > 0.0) {
-            break;
+            return false;
         }
         for j in 0..eq {
             schur[(j, j)] += delta * dmax;
         }
+        true
+    }
+    let eq = schur.nrows();
+    let first = *delta;
+    if first > 0.0 && !regularize(&mut schur, first) {
+        return Err(Error::new("nonpositive dense Schur diagonal"));
+    }
+    let error = match SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
+        Ok(factor) => return Ok(factor),
+        Err(error) => error,
+    };
+    for &d in LADDER.iter().filter(|&&d| d > first) {
+        let mut schur = Matrix::zeros(eq, eq);
+        assembler.assemble_blocks_lower_parallel_into(scaling, &mut schur, threads)?;
+        if !regularize(&mut schur, d) {
+            break;
+        }
         if let Ok(factor) = SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
             if schur_log() {
-                eprintln!("HF_SCHUR dense factor regularized by {delta:.0e} * max diag");
+                eprintln!("HF_SCHUR dense factor regularized by {d:.0e} * max diag");
             }
+            *delta = d;
             return Ok(factor);
         }
     }
@@ -1234,6 +1259,7 @@ mod tests {
             identity_diag: vec![1.; eq],
             identity_active: false,
             threads: 1,
+            dense_delta: 0.0,
         };
         let mut solver = BlockKkt::new(backend).unwrap();
         let size = 2 * n + eq;
@@ -1735,6 +1761,7 @@ mod tests {
                 identity_diag: vec![1.; solver.backend.layout.eq],
                 identity_active: false,
                 threads: 1,
+                dense_delta: 0.0,
             };
             for seed in 0..3 {
                 let rhs: Vec<_> = (0..data.n + data.m)
