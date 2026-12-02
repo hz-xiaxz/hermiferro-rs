@@ -147,7 +147,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[global_allocator]
 static TRACK: hermiferro::prof::TrackingAlloc = hermiferro::prof::TrackingAlloc;
 
-#[cfg(feature = "mimalloc")]
+// memtrack wraps the system allocator, so it wins when both features are on.
+#[cfg(all(feature = "mimalloc", not(feature = "memtrack")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

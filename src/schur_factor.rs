@@ -191,7 +191,10 @@ impl BlockRowSets {
 
 /// Splits a CSC pattern into one row list per column.
 pub(crate) fn csc_to_columns(col_ptr: &[usize], row_idx: &[usize]) -> Vec<Vec<usize>> {
-    col_ptr.windows(2).map(|w| row_idx[w[0]..w[1]].to_vec()).collect()
+    col_ptr
+        .windows(2)
+        .map(|w| row_idx[w[0]..w[1]].to_vec())
+        .collect()
 }
 
 /// Same result as the pair-pushing loop (sorted distinct rows `>= j` per column,
@@ -302,7 +305,11 @@ impl SparseAnalysis {
     }
 
     /// Same as [`Self::new`] from a CSC lower pattern, without copying it.
-    pub(crate) fn from_lower_csc(eq: usize, col_ptr: Vec<usize>, row_idx: Vec<usize>) -> Result<Self> {
+    pub(crate) fn from_lower_csc(
+        eq: usize,
+        col_ptr: Vec<usize>,
+        row_idx: Vec<usize>,
+    ) -> Result<Self> {
         if eq == 0 || col_ptr.len() != eq + 1 || col_ptr[eq] != row_idx.len() {
             return Err(Error::new("invalid sparse Schur dimensions"));
         }

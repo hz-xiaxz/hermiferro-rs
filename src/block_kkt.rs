@@ -117,7 +117,10 @@ impl Layout {
         let nnz = self.f_csc.index.len();
         let mut col = Vec::with_capacity(nnz);
         for k in 0..self.n {
-            col.extend(std::iter::repeat_n(k, self.f_csc.ptr[k + 1] - self.f_csc.ptr[k]));
+            col.extend(std::iter::repeat_n(
+                k,
+                self.f_csc.ptr[k + 1] - self.f_csc.ptr[k],
+            ));
         }
         SparseCoo {
             shape: [self.eq, self.n],
