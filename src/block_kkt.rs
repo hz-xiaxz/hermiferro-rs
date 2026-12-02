@@ -853,7 +853,9 @@ impl BlockKktBackend {
                 let __t1 = std::time::Instant::now();
                 if eq > 0 {
                     let schur = buffer.take().expect("assembled Schur buffer");
-                    *factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
+                    *factor = Some(factor_dense_schur(
+                        &self.assembler,
+                        &self.scaling,
                         schur,
                         self.threads,
                     )?);
@@ -869,8 +871,11 @@ impl BlockKktBackend {
                     threads,
                 )?;
                 let schur = st.fallback.take().expect("assembled Schur buffer");
-                st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
-                    schur, threads,
+                st.fallback_factor = Some(factor_dense_schur(
+                    &self.assembler,
+                    &self.scaling,
+                    schur,
+                    threads,
                 )?);
                 st.dense_active = true;
             }
@@ -951,8 +956,11 @@ impl BlockKktBackend {
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     let schur = st.fallback.take().expect("assembled Schur buffer");
-                    st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
-                        schur, threads,
+                    st.fallback_factor = Some(factor_dense_schur(
+                        &self.assembler,
+                        &self.scaling,
+                        schur,
+                        threads,
                     )?);
                     st.dense_active = true;
                     crate::prof::add(crate::prof::FACTOR, __t1);
@@ -1052,6 +1060,44 @@ impl SchurBackend for BlockKktBackend {
             nnz_l,
         }
     }
+}
+
+/// Factor an assembled dense Schur matrix. Near convergence the matrix can
+/// lose definiteness to rounding (pw_P3_n, iteration 39 at mu = 1e-6: "matrix
+/// is not positive definite"), which used to stop the IPM with a numerical
+/// error well short of the requested accuracy. Then the matrix is assembled
+/// again with `delta * max(diag)` added to its diagonal, for delta = 1e-14,
+/// 1e-12, 1e-10 in turn. Refinement against the original KKT operator
+/// corrects the regularized solves.
+fn factor_dense_schur(
+    assembler: &SparseSchur,
+    scaling: &PsdBlockDiagonal,
+    schur: Matrix,
+    threads: usize,
+) -> Result<SpdFactor> {
+    let eq = schur.nrows();
+    let error = match SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
+        Ok(factor) => return Ok(factor),
+        Err(error) => error,
+    };
+    for delta in [1e-14, 1e-12, 1e-10] {
+        let mut schur = Matrix::zeros(eq, eq);
+        assembler.assemble_blocks_lower_parallel_into(scaling, &mut schur, threads)?;
+        let dmax = (0..eq).map(|j| schur[(j, j)]).fold(0.0, f64::max);
+        if !(dmax.is_finite() && dmax > 0.0) {
+            break;
+        }
+        for j in 0..eq {
+            schur[(j, j)] += delta * dmax;
+        }
+        if let Ok(factor) = SpdFactor::from_checked_lower_owned_with_threads(schur, threads) {
+            if schur_log() {
+                eprintln!("HF_SCHUR dense factor regularized by {delta:.0e} * max diag");
+            }
+            return Ok(factor);
+        }
+    }
+    Err(error)
 }
 
 fn is_identity_matrix(n: usize, g: &[f64]) -> bool {
