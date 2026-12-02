@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 21] = [
     "assemble",
     "factor",
     "schur_solve",
@@ -21,6 +21,10 @@ pub const NAMES: [&str; 17] = [
     "asm_psd",
     "n_schur_solves",
     "n_kkt_solves",
+    "candidate_check",
+    "gondzio_all",
+    "info_update",
+    "take_step",
 ];
 pub const ASSEMBLE: usize = 0;
 pub const FACTOR: usize = 1;
@@ -39,7 +43,11 @@ pub const ASM_SMALL: usize = 13;
 pub const ASM_PSD: usize = 14;
 pub const N_SCHUR: usize = 15;
 pub const N_KKT: usize = 16;
-const NN: usize = 17;
+pub const CHECK: usize = 17;
+pub const GONDZIO: usize = 18;
+pub const INFO: usize = 19;
+pub const TAKE_STEP: usize = 20;
+const NN: usize = 21;
 
 static ACC: [AtomicU64; NN] = [const { AtomicU64::new(0) }; NN];
 static TOT: [AtomicU64; NN] = [const { AtomicU64::new(0) }; NN];
@@ -59,7 +67,7 @@ pub fn count(i: usize) {
     }
 }
 fn fmt(i: usize, v: u64) -> String {
-    if i >= N_SCHUR {
+    if i == N_SCHUR || i == N_KKT {
         format!("{}={}", NAMES[i], v)
     } else {
         format!("{}={:.4}", NAMES[i], v as f64 * 1e-9)

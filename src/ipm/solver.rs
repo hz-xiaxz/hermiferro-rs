@@ -1182,12 +1182,14 @@ impl IpmSolver {
             self.info.step_length = alpha;
             self.info.sigma = sigma;
             self.info.iterations = iter;
+            let __ti = Instant::now();
             self.info.update(
                 &self.data,
                 &self.variables,
                 &self.residuals,
                 start.elapsed().as_secs_f64(),
             );
+            crate::prof::add(crate::prof::INFO, __ti);
             if self.settings.verbose {
                 if iter == 0 {
                     eprintln!(
@@ -1225,7 +1227,10 @@ impl IpmSolver {
             {
                 self.solution
                     .populate_from(&self.data, &self.variables, &self.info);
-                match validator(&self.solution, false) {
+                let __t = Instant::now();
+                let __decision = validator(&self.solution, false);
+                crate::prof::add(crate::prof::CHECK, __t);
+                match __decision {
                     CandidateCheck::Accept => {}
                     decision
                     @ (CandidateCheck::Continue | CandidateCheck::InsufficientProgress) => {
@@ -1268,7 +1273,10 @@ impl IpmSolver {
                 self.info.status = IpmStatus::Solved;
                 self.solution
                     .populate_from(&self.data, &self.variables, &self.info);
-                if matches!(validator(&self.solution, true), CandidateCheck::Accept) {
+                let __t = Instant::now();
+                let __accepted = matches!(validator(&self.solution, true), CandidateCheck::Accept);
+                crate::prof::add(crate::prof::CHECK, __t);
+                if __accepted {
                     is_done = true;
                 } else {
                     self.info.status = IpmStatus::Unsolved;
@@ -1387,6 +1395,7 @@ impl IpmSolver {
                 StepDirection::Affine,
             );
             crate::prof::add(crate::prof::STEP_LEN, __t);
+            let __tg = Instant::now();
             if let Some((corr_rhs, corr_lhs, trial_step)) = gondzio_bufs.as_mut()
                 && iter > 1
                 && alpha < 0.95
@@ -1454,6 +1463,7 @@ impl IpmSolver {
                     }
                 }
             }
+            crate::prof::add(crate::prof::GONDZIO, __tg);
             alpha *= self.settings.max_step_fraction;
             if !alpha.is_finite() || alpha <= self.settings.min_terminate_step_length.max(0.0) {
                 alpha = 0.0;
@@ -1461,8 +1471,10 @@ impl IpmSolver {
                 break;
             }
 
+            let __ts = Instant::now();
             self.info.save_prev(&self.variables, &mut self.prev_vars);
             self.variables.add_step(&self.step_lhs, alpha);
+            crate::prof::add(crate::prof::TAKE_STEP, __ts);
         }
 
         if alpha == 0.0 {
