@@ -559,7 +559,7 @@ impl RealPsdCone {
             if !v.is_finite() {
                 return false;
             }
-            out[0] = v - v.clamp(lo, hi);
+            out[0] = super::gondzio_delta(v, lo, hi);
             return true;
         }
         // Store W(dz) in `out` temporarily and W^-T(ds) in `d.wvec`, hitting the
@@ -648,7 +648,7 @@ impl RealPsdCone {
                 if !ev.is_finite() {
                     return false;
                 }
-                let neg_delta = ev - ev.clamp(lo, hi);
+                let neg_delta = super::gondzio_delta(ev, lo, hi);
                 if neg_delta != 0.0 {
                     any_nonzero = true;
                 }

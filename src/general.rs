@@ -1022,13 +1022,17 @@ fn status_name(status: IpmStatus) -> &'static str {
 
 /// Step rule for the block-Schur paths. On the bootstrap SDPs most short steps
 /// are blocked by small dual PSD blocks after the iterates lose centrality.
-/// A 0.95 fraction to the boundary (instead of 0.99) and up to two Gondzio
-/// correctors that each aim 0.3 further keep the iterates better centred:
-/// with the dense Schur factor, iterations 31/52/45 -> 27/45/39 on
-/// pw_P2_n / pj_P2 / pw_P3_n.
+/// A 0.95 fraction to the boundary (instead of 0.99) and Gondzio correctors
+/// that each aim 0.3 further keep the iterates better centred: with the
+/// dense Schur factor, two of them took iterations 31/52/45 -> 27/45/39 on
+/// pw_P2_n / pj_P2 / pw_P3_n. Since the corrector targets are capped
+/// (`gondzio_delta`), more of them keep paying off: 2 -> 4 took 31/47/39 ->
+/// 29/46/33 on pw_P2_n / pj_P2 / pw_P3_n (6 took 29/44/35). 16-thread wall
+/// time on an Intel Xeon w9-3595X: pw_P3_n 23.2 -> 15.9 s (with the unsplit endgame),
+/// pw_P2_n -10%, pj_P2 within noise. MOSEK takes 22/27/31 iterations.
 fn block_schur_steps(cfg: &mut IpmSettings) {
     cfg.max_step_fraction = 0.95;
-    cfg.max_centrality_correctors = 2;
+    cfg.max_centrality_correctors = 4;
     cfg.centrality_corrector_step = 0.30;
 }
 

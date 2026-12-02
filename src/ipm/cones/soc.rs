@@ -446,7 +446,7 @@ impl SecondOrderCone {
             if !v.is_finite() {
                 return false;
             }
-            out[0] = v - v.clamp(lo, hi);
+            out[0] = super::gondzio_delta(v, lo, hi);
             return true;
         }
         // Compute z_hat = lambda + alpha * W(dz) and s_hat = lambda + alpha * W^-1(ds).
@@ -481,8 +481,8 @@ impl SecondOrderCone {
         }
         let eig_hi = t0 + u_norm;
         let eig_lo = t0 - u_norm;
-        let d_hi = eig_hi - eig_hi.clamp(lo, hi);
-        let d_lo = eig_lo - eig_lo.clamp(lo, hi);
+        let d_hi = super::gondzio_delta(eig_hi, lo, hi);
+        let d_lo = super::gondzio_delta(eig_lo, lo, hi);
         out[0] = 0.5 * (d_hi + d_lo);
         if u_norm > 0.0 {
             let scale = 0.5 * (d_hi - d_lo) / u_norm;

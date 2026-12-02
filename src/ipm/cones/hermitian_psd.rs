@@ -555,7 +555,7 @@ impl HermitianPsdCone {
             if !v.is_finite() {
                 return false;
             }
-            out[0] = v - v.clamp(lo, hi);
+            out[0] = super::gondzio_delta(v, lo, hi);
             return true;
         }
         // 1. W(dz) -> `out` (hits `dual_step` cache after `step_length`), unpack into `f.y`.
@@ -605,7 +605,7 @@ impl HermitianPsdCone {
                 if !ev.is_finite() {
                     return false;
                 }
-                let neg_delta = ev - ev.clamp(lo, hi);
+                let neg_delta = super::gondzio_delta(ev, lo, hi);
                 if neg_delta != 0.0 {
                     any_nonzero = true;
                 }
@@ -645,7 +645,7 @@ impl HermitianPsdCone {
                 if !ev.is_finite() {
                     return false;
                 }
-                let neg_delta = ev - ev.clamp(lo, hi);
+                let neg_delta = super::gondzio_delta(ev, lo, hi);
                 if neg_delta != 0.0 {
                     any_nonzero = true;
                 }
