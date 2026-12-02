@@ -232,7 +232,9 @@ impl<B: SchurBackend> StructuredKkt<B> {
             norm = next;
         }
         if log {
-            eprintln!("HF_IR b {normb:.3e} tol {tolerance:.3e} r0 {first:.3e} r {norm:.3e} steps {steps}");
+            eprintln!(
+                "HF_IR b {normb:.3e} tol {tolerance:.3e} r0 {first:.3e} r {norm:.3e} steps {steps}"
+            );
         }
         // Match upstream's finite-result convention; original-data acceptance
         // is independently enforced after the outer solve.

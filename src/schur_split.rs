@@ -378,7 +378,10 @@ impl SmallLu {
                 Default::default(),
             );
         });
-        if (0..n).any(|i| !(lu[(i, i)].abs() > scale * 1e-300)) {
+        if (0..n).any(|i| {
+            let v = lu[(i, i)].abs();
+            v.is_nan() || v <= scale * 1e-300
+        }) {
             return Err(Error::new("singular split Schur capacitance matrix"));
         }
         Ok(Self {

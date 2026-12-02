@@ -100,6 +100,7 @@ impl TreePlan {
         let pattern = |s: usize| &pat[pat_ptr[s]..pat_ptr[s + 1]];
         let mut parent = vec![NONE; ns];
         let mut nchild = vec![0u32; ns];
+        #[allow(clippy::needless_range_loop)] // the index is also used as a value
         for s in 0..ns {
             if let Some(&r) = pattern(s).first() {
                 parent[s] = sn_of[r];

@@ -235,6 +235,7 @@ fn lower_gram(
     let mut next = row_ptr.clone();
     let mut occ = vec![(0usize, 0usize); entries.len()];
     for c in 0..columns.len() {
+        #[allow(clippy::needless_range_loop)] // the index is also used as a value
         for p in ptr[c]..ptr[c + 1] {
             let j = entries[p].0;
             occ[next[j]] = (p, ptr[c + 1]);

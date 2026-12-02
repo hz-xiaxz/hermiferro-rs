@@ -426,9 +426,7 @@ fn only_complementarity_failed(out: &GeneralSolution) -> bool {
     let tol = out.requested_tolerance;
     out.solution_kind == "point"
         && original_point_errors(out).is_some_and(|[p, d, g, c, pc, dc]| {
-            c.is_finite()
-                && c > tol
-                && [p, d, g, pc, dc].iter().all(|v| v.is_finite() && *v <= tol)
+            c.is_finite() && c > tol && [p, d, g, pc, dc].iter().all(|v| v.is_finite() && *v <= tol)
         })
 }
 
@@ -474,7 +472,10 @@ impl SolveRun<'_> {
         let __t = Instant::now();
         let __terms = crate::block_kkt::overlapping_equality_terms(&reduction.a, cones)?;
         if crate::prof::on() {
-            eprintln!("HF_PROF rank overlap_terms {:.3}s", __t.elapsed().as_secs_f64());
+            eprintln!(
+                "HF_PROF rank overlap_terms {:.3}s",
+                __t.elapsed().as_secs_f64()
+            );
         }
         match __terms {
             None => Ok((false, None)),
@@ -1196,7 +1197,14 @@ mod real_schur_fallback_tests {
     }
 
     fn point_with_errors(errors: [f64; 6]) -> GeneralSolution {
-        let [primal_affine, dual_affine, relative_gap, complementarity, pc, dc] = errors;
+        let [
+            primal_affine,
+            dual_affine,
+            relative_gap,
+            complementarity,
+            pc,
+            dc,
+        ] = errors;
         GeneralSolution {
             engine: String::new(),
             upstream_status: "numerical_error".into(),
@@ -1236,14 +1244,31 @@ mod real_schur_fallback_tests {
     #[test]
     fn only_complementarity_failure_skips_the_generic_fallback() {
         // pj_P2-like: residuals and gap pass, complementarity 3e-7 > 1e-8.
-        assert!(only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 0.])));
+        assert!(only_complementarity_failed(&point_with_errors([
+            2e-10, 1e-10, 1e-11, 3e-7, 0., 0.
+        ])));
         // Everything passes: not this case (and not a breakdown either).
-        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 1e-9, 0., 0.])));
+        assert!(!only_complementarity_failed(&point_with_errors([
+            2e-10, 1e-10, 1e-11, 1e-9, 0., 0.
+        ])));
         // A residual, the gap or a cone check fails too: keep the fallback.
-        assert!(!only_complementarity_failed(&point_with_errors([2e-8, 1e-10, 1e-11, 3e-7, 0., 0.])));
-        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-6, 3e-7, 0., 0.])));
-        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 1e-6])));
-        assert!(!only_complementarity_failed(&point_with_errors([2e-10, 1e-10, 1e-11, f64::NAN, 0., 0.])));
+        assert!(!only_complementarity_failed(&point_with_errors([
+            2e-8, 1e-10, 1e-11, 3e-7, 0., 0.
+        ])));
+        assert!(!only_complementarity_failed(&point_with_errors([
+            2e-10, 1e-10, 1e-6, 3e-7, 0., 0.
+        ])));
+        assert!(!only_complementarity_failed(&point_with_errors([
+            2e-10, 1e-10, 1e-11, 3e-7, 0., 1e-6
+        ])));
+        assert!(!only_complementarity_failed(&point_with_errors([
+            2e-10,
+            1e-10,
+            1e-11,
+            f64::NAN,
+            0.,
+            0.
+        ])));
         let mut certificate = point_with_errors([2e-10, 1e-10, 1e-11, 3e-7, 0., 0.]);
         certificate.solution_kind = "primal_infeasibility_certificate".into();
         assert!(!only_complementarity_failed(&certificate));

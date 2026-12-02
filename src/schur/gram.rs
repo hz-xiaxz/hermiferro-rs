@@ -343,7 +343,7 @@ impl GramBlock {
             for k in 0..j {
                 d -= l[j * n + k] * l[j * n + k];
             }
-            if !(d > 0.0) || !d.is_finite() {
+            if d.is_nan() || d <= 0.0 || !d.is_finite() {
                 return None;
             }
             let d = d.sqrt();
@@ -650,12 +650,7 @@ pub(super) fn assemble_blocks_lower(
     bounds.push(m);
     starts.push(targets.len());
     let missing = std::sync::atomic::AtomicBool::new(false);
-    let chunks: Vec<_> = out
-        .chunks(&bounds)
-        .into_iter()
-        .enumerate()
-        .map(|(c, chunk)| (c, chunk))
-        .collect();
+    let chunks: Vec<_> = out.chunks(&bounds).into_iter().enumerate().collect();
     run_pool(workers, chunks, |(c, mut chunk)| {
         for &(col, b, i, jj) in &targets[starts[c]..starts[c + 1]] {
             let rows = &blocks[b].0.rows;
@@ -751,7 +746,8 @@ pub(super) fn add_lower_panels(
     } else {
         // Panels come in decreasing size; hand them out in that order.
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let panels: Vec<std::sync::Mutex<Option<(usize, &mut [Col<'_>])>>> = panels
+        type Slot<'a, 'b> = std::sync::Mutex<Option<(usize, &'a mut [Col<'b>])>>;
+        let panels: Vec<Slot<'_, '_>> = panels
             .into_iter()
             .map(|p| std::sync::Mutex::new(Some(p)))
             .collect();
@@ -1169,6 +1165,23 @@ impl SmallGram {
             }
         }
         ok
+    }
+}
+
+/// Local-only profiling (`HF_PROF_BLOCKS=1`): formation and panel time of a Gram block.
+struct PrintGram(usize, usize, f64, std::time::Instant);
+impl Drop for PrintGram {
+    fn drop(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("HF_PROF_BLOCKS").is_some()) {
+            eprintln!(
+                "HF_GRAM side={} rows={} form={:.4} panels={:.4}",
+                self.0,
+                self.1,
+                self.2,
+                self.3.elapsed().as_secs_f64()
+            );
+        }
     }
 }
 
@@ -1624,23 +1637,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-}
-
-/// Local-only profiling (`HF_PROF_BLOCKS=1`): formation and panel time of a Gram block.
-struct PrintGram(usize, usize, f64, std::time::Instant);
-impl Drop for PrintGram {
-    fn drop(&mut self) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var_os("HF_PROF_BLOCKS").is_some()) {
-            eprintln!(
-                "HF_GRAM side={} rows={} form={:.4} panels={:.4}",
-                self.0,
-                self.1,
-                self.2,
-                self.3.elapsed().as_secs_f64()
-            );
         }
     }
 }

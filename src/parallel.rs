@@ -151,7 +151,11 @@ mod pass_tests {
     fn chunked_passes_match_serial_at_every_thread_count() {
         let n = 3 * PAR_PASS_MIN + 17;
         let base: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
-        let serial: Vec<f64> = base.iter().enumerate().map(|(i, v)| v * (i as f64 + 0.5)).collect();
+        let serial: Vec<f64> = base
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * (i as f64 + 0.5))
+            .collect();
         for threads in [1, 2, 3, 5, 16] {
             let mut v = base.clone();
             for_chunks_mut(&mut v, threads, |off, c| {

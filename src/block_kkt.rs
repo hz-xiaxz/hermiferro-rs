@@ -344,12 +344,13 @@ fn schur_log() -> bool {
     *ON.get_or_init(|| std::env::var_os("HF_SCHUR_LOG").is_some())
 }
 
-/// Per-refresh cost model, in seconds on one core of the reference machine
-/// (AMD EPYC 7742), for choosing dense or sparse storage. Factor rates are per
-/// flop with `m^3 / 3` flops for a dense Cholesky; assembly is the estimated
-/// kernel work of `SparseSchur::sparse_plan`. Calibrated on three bootstrap
-/// SDPs (m = 3845..10121) at 1 and 16 threads.
 mod cost {
+    //! Per-refresh cost model, in seconds on one core of the reference machine
+    //! (AMD EPYC 7742), for choosing dense or sparse storage. Factor rates are
+    //! per flop with `m^3 / 3` flops for a dense Cholesky; assembly is the
+    //! estimated kernel work of `SparseSchur::sparse_plan`. Calibrated on three
+    //! bootstrap SDPs (m = 3845..10121) at 1 and 16 threads.
+    //!
     //! Per-refresh time model for the storage choice. Rates refitted on
     //! 2026-12-01 to per-refresh `HF_PROF` times of pw_P2_n, pj_P2 and pw_P3_n
     //! at 1 and 16 threads (Intel Xeon w9-3595X, 16 pinned cores), with the
@@ -854,11 +855,15 @@ impl SchurBackend for BlockKktBackend {
             SchurStorage::Sparse(st) if st.sticky_dense => {
                 let threads = self.threads;
                 let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                self.assembler
-                    .assemble_blocks_lower_parallel_into(&self.scaling, schur, threads)?;
+                self.assembler.assemble_blocks_lower_parallel_into(
+                    &self.scaling,
+                    schur,
+                    threads,
+                )?;
                 let schur = st.fallback.take().expect("assembled Schur buffer");
-                st.fallback_factor =
-                    Some(SpdFactor::from_checked_lower_owned_with_threads(schur, threads)?);
+                st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
+                    schur, threads,
+                )?);
                 st.dense_active = true;
             }
             SchurStorage::Sparse(st) => {
@@ -879,8 +884,10 @@ impl SchurBackend for BlockKktBackend {
                 crate::prof::add(crate::prof::ASSEMBLE, __t0);
                 let __t1 = std::time::Instant::now();
                 let blocks = self.scaling.blocks();
-                let factored = assembled
-                    .and_then(|()| st.split.factorize(|b| blocks[b][(0, 0)], threads, schur_log()));
+                let factored = assembled.and_then(|()| {
+                    st.split
+                        .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                });
                 crate::prof::add(crate::prof::FACTOR, __t1);
                 if schur_log() {
                     let t = st.split.timings;
@@ -933,7 +940,9 @@ impl SchurBackend for BlockKktBackend {
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     let schur = st.fallback.take().expect("assembled Schur buffer");
-                    st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_with_threads(schur, threads)?);
+                    st.fallback_factor = Some(SpdFactor::from_checked_lower_owned_with_threads(
+                        schur, threads,
+                    )?);
                     st.dense_active = true;
                     crate::prof::add(crate::prof::FACTOR, __t1);
                 } else {

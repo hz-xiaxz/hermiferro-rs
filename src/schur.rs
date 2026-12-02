@@ -601,6 +601,7 @@ impl SmallPart {
         let nchunk = workers * 4;
         let mut bounds = vec![0usize];
         let mut acc = 0usize;
+        #[allow(clippy::needless_range_loop)] // the index is also used as a value
         for j in 0..m {
             acc += cost[j];
             if acc * nchunk >= total * bounds.len() && bounds.len() < nchunk {
@@ -618,7 +619,8 @@ impl SmallPart {
             rem = right;
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let chunks: Vec<std::sync::Mutex<Option<(usize, MatMut<'_, f64>)>>> = chunks
+        type Slot<'a> = std::sync::Mutex<Option<(usize, MatMut<'a, f64>)>>;
+        let chunks: Vec<Slot<'_>> = chunks
             .into_iter()
             .map(|c| std::sync::Mutex::new(Some(c)))
             .collect();
@@ -734,7 +736,8 @@ fn build_blocks(rows: Vec<Vec<(usize, Entry)>>, sides: &[usize], threads: usize)
             .collect();
     }
     let nchunk = 4 * workers;
-    let mut runs: Vec<Vec<(Vec<(usize, Entry)>, usize)>> = vec![Vec::new()];
+    type Run = Vec<(Vec<(usize, Entry)>, usize)>;
+    let mut runs: Vec<Run> = vec![Vec::new()];
     let mut acc = 0usize;
     for (list, &side) in rows.into_iter().zip(sides) {
         acc += list.len();
@@ -1142,15 +1145,6 @@ impl SparseSchur {
             }
         }
         Ok(())
-    }
-
-    /// Lower-triangle row co-occurrence graph across PSD blocks (only for multi-block models).
-    #[cfg(test)]
-    pub(crate) fn row_cooccurrence(
-        &self,
-        abort_if_nnz_exceeds: Option<usize>,
-    ) -> Option<Vec<Vec<usize>>> {
-        self.row_cooccurrence_excluding(&[], abort_if_nnz_exceeds)
     }
 
     /// Row co-occurrence of the blocks not marked in `exclude` (indexed by
@@ -2761,6 +2755,10 @@ mod lower_tests {
                 .assemble_blocks_into(&scaling, &mut reference)
                 .unwrap();
             let poison = f64::from_bits(0x7ff8_0000_0000_0077);
+            // The scalar runs add the same products as the pair loop but in a
+            // different order, so they agree with it to rounding; every thread
+            // count must give the same bits as one thread.
+            let mut first: Option<Matrix> = None;
             for threads in [1usize, 3, 8] {
                 let mut lower = Matrix::from_fn(m, m, |i, j| if i < j { poison } else { 5. });
                 kernel
@@ -2771,15 +2769,22 @@ mod lower_tests {
                         let (actual, expected) = (lower[(i, j)], reference[(i, j)]);
                         if i < j {
                             assert_eq!(actual.to_bits(), poison.to_bits(), "upper was touched");
-                        } else {
+                            continue;
+                        }
+                        assert!(
+                            (actual - expected).abs() <= 1e-13 * expected.abs().max(1.0),
+                            "threads={threads} ({i},{j}): {actual} vs {expected}"
+                        );
+                        if let Some(first) = &first {
                             assert_eq!(
                                 actual.to_bits(),
-                                expected.to_bits(),
-                                "threads={threads} ({i},{j}): {actual} vs {expected}"
+                                first[(i, j)].to_bits(),
+                                "threads={threads} ({i},{j}) differs from one thread"
                             );
                         }
                     }
                 }
+                first.get_or_insert(lower);
             }
         }
     }
@@ -2884,9 +2889,13 @@ mod lower_tests {
             let plan = kernel.sparse_plan(&exclude).unwrap();
             let mut reference: Option<Vec<f64>> = None;
             for threads in [1, 2, 5] {
-                let mut solver =
-                    crate::schur_factor::SparseSchurSolver::try_new(m, &col_rows, MAX_SCHUR_BYTES, 1)
-                        .unwrap();
+                let mut solver = crate::schur_factor::SparseSchurSolver::try_new(
+                    m,
+                    &col_rows,
+                    MAX_SCHUR_BYTES,
+                    1,
+                )
+                .unwrap();
                 let (col_ptr, row_idx, values) = solver.pattern_and_values_mut();
                 values.fill(f64::NAN);
                 kernel

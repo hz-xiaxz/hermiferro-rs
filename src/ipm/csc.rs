@@ -221,8 +221,8 @@ impl CscMatrix {
         debug_assert_eq!(out.len(), self.n);
         for (j, slot) in out.iter_mut().enumerate() {
             let mut mx = 0.0_f64;
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                mx = mx.max(self.nzval[k].abs());
+            for &v in &self.nzval[self.colptr[j]..self.colptr[j + 1]] {
+                mx = mx.max(v.abs());
             }
             *slot = mx;
         }

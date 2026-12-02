@@ -241,7 +241,7 @@ impl CanonicalProblem {
     /// entries as zero (`MSK_DPAR_DATA_SYM_MAT_TOL` = 1e-12). Cone rows are left
     /// untouched. Returns the number of entries removed.
     pub fn drop_rounding_noise(&mut self, rtol: f64) -> usize {
-        if !(rtol > 0.0) || self.zero_rows == 0 {
+        if rtol.is_nan() || rtol <= 0.0 || self.zero_rows == 0 {
             return 0;
         }
         let m = self.zero_rows;

@@ -318,8 +318,8 @@ impl SecondOrderCone {
         let mut k = 0usize;
         for j in 0..self.dim {
             let wj = self.w[j];
-            for i in 0..j {
-                packed[k] = eta2 * (2.0 * self.w[i] * wj);
+            for &wi in &self.w[..j] {
+                packed[k] = eta2 * (2.0 * wi * wj);
                 k += 1;
             }
             let j_diag = if j == 0 { -1.0 } else { 1.0 };

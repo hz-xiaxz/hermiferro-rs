@@ -53,6 +53,7 @@ fn lower_cooccurrence_bitset<'a>(
     let mut acc = vec![0u64; words];
     let mut cols = Vec::with_capacity(eq);
     let mut total_nnz = 0usize;
+    #[allow(clippy::needless_range_loop)] // the index is also used as a value
     for j in 0..eq {
         let w0 = j / 64;
         acc[w0..].fill(0);
@@ -135,7 +136,7 @@ fn nested_dissection(a: &SymbolicSparseColMat<usize>) -> Result<Vec<usize>> {
             iperm.as_mut_ptr(),
         )
     };
-    if status != metis_sys::rstatus_et_METIS_OK as i32 {
+    if status != metis_sys::rstatus_et_METIS_OK {
         return Err(Error::new(format!("METIS_NodeND failed ({status})")));
     }
     Ok(perm.into_iter().map(|p| p as usize).collect())
@@ -496,31 +497,31 @@ impl SparseSchurSolver {
             tree.factor(&self.values, numeric)
                 .map_err(|index| LltError::NonPositivePivot { index })
         } else {
-        crate::parallel::with_par(threads, large, |par| {
-            let mut team_mem;
-            let stack = if matches!(par, Par::Seq) {
-                MemStack::new(factor_scratch)
-            } else {
-                let req =
-                    symbolic.factorize_numeric_llt_scratch::<f64>(par.shape(), Default::default());
-                team_mem = MemBuffer::try_new(req)
-                    .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
-                MemStack::new(&mut team_mem)
-            };
-            Ok::<_, Error>(
-                symbolic
-                    .factorize_numeric_llt::<f64>(
-                        numeric,
-                        mat,
-                        Side::Lower,
-                        Default::default(),
-                        par,
-                        stack,
-                        Default::default(),
-                    )
-                    .map(|_| ()),
-            )
-        })?
+            crate::parallel::with_par(threads, large, |par| {
+                let mut team_mem;
+                let stack = if matches!(par, Par::Seq) {
+                    MemStack::new(factor_scratch)
+                } else {
+                    let req = symbolic
+                        .factorize_numeric_llt_scratch::<f64>(par.shape(), Default::default());
+                    team_mem = MemBuffer::try_new(req)
+                        .map_err(|_| Error::new("cannot allocate sparse Schur factor scratch"))?;
+                    MemStack::new(&mut team_mem)
+                };
+                Ok::<_, Error>(
+                    symbolic
+                        .factorize_numeric_llt::<f64>(
+                            numeric,
+                            mat,
+                            Side::Lower,
+                            Default::default(),
+                            par,
+                            stack,
+                            Default::default(),
+                        )
+                        .map(|_| ()),
+                )
+            })?
         };
         let to_original = |p: usize| match self.symbolic_llt.perm() {
             Some(perm) => perm.arrays().0[p],
@@ -923,6 +924,7 @@ mod tree_tests {
             state
         };
         let mut cols: Vec<std::collections::BTreeMap<usize, f64>> = vec![Default::default(); n];
+        #[allow(clippy::needless_range_loop)] // the index is also used as a value
         for i in 0..n {
             let (x, y) = (i % k, i / k);
             if x + 1 < k {

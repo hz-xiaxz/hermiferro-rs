@@ -1459,7 +1459,10 @@ impl IpmSolver {
                 IpmStatus::MaxIterations | IpmStatus::MaxTime
             ))
             && let (Some((best_merit, best_iter)), Some(vars)) = (best, best_vars.as_ref())
-            && !(self.info.merit(&self.settings) <= best_merit)
+            && !matches!(
+                self.info.merit(&self.settings).partial_cmp(&best_merit),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
         {
             self.variables.copy_from(vars);
             self.residuals.update(&self.variables, &self.data);
