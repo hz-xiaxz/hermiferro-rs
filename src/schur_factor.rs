@@ -292,7 +292,7 @@ impl SparseAnalysis {
 }
 
 /// `HF_TREE=0` keeps colmat's sequential supernodal factor.
-fn tree_enabled() -> bool {
+pub(crate) fn tree_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HF_TREE").is_none_or(|v| v != "0"))
 }

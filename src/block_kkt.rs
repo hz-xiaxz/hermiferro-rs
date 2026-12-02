@@ -430,9 +430,24 @@ const DENSE_COL_CANDIDATES: [usize; 12] = [0, 8, 16, 24, 32, 48, 64, 96, 128, 16
 /// Fill-reducing ordering of the chosen pattern: AMD (from the candidate
 /// analysis) or METIS nested dissection, whichever needs fewer factor flops.
 /// `HF_ORDER=amd|metis` forces one.
-fn choose_ordering(amd: SparseAnalysis) -> SparseAnalysis {
+///
+/// With more than one thread the AMD pattern is factored by the tree plan,
+/// which METIS orders do not use, and AMD is kept: on the bootstrap P2
+/// patterns METIS halves the flops, but its work sits in left-looking updates
+/// from mid-size separators, while AMD's sits in one dense root block that a
+/// thread team factors well. Same-node A/B at 16 threads (AMD EPYC 7742, 16 cores):
+/// pw_P2_n 15.0 vs 16.9 s and 28 vs 31 iterations, pj_P2 9.6 vs 10.5 s; on
+/// a Xeon w9-3595X the two are within noise.
+fn choose_ordering(amd: SparseAnalysis, threads: usize) -> SparseAnalysis {
     let mode = std::env::var("HF_ORDER").unwrap_or_default();
-    if mode == "amd" {
+    if mode == "amd" || (mode != "metis" && threads > 1 && crate::schur_factor::tree_enabled()) {
+        if schur_log() && mode != "amd" {
+            eprintln!(
+                "HF_SCHUR ordering: amd (tree plan at {threads} threads), nnz(L)={} flops={:.3e}",
+                amd.nnz_l(),
+                amd.factor_flops()
+            );
+        }
         return amd;
     }
     let started = std::time::Instant::now();
@@ -599,7 +614,7 @@ fn select_sparse(
     if !chosen {
         return None;
     }
-    let analysis = choose_ordering(analysis);
+    let analysis = choose_ordering(analysis, threads);
     let mut exclude = vec![false; nblocks];
     let mut dense = Vec::with_capacity(k);
     for &(b, _) in &scalars[..k] {
