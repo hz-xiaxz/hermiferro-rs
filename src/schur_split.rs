@@ -29,6 +29,11 @@ use crate::{Error, Result};
 
 /// Pivots of the scaled `M_s` at or below this are pinned.
 pub(crate) const DEFAULT_PIN_EPS: f64 = 1e-11;
+/// Rows whose pivot comes within this factor of `pin_eps` are pinned up front
+/// at the next refresh, which saves the second factorization a new small
+/// pivot would force there. Rusty whole-node A/B (16 threads, port12):
+/// pw_P3_n -1.8%, pw_P2_n -2.7%, pj_P2 neutral, same iterations.
+const DEFAULT_PIN_AHEAD: f64 = 100.0;
 /// Diagonal shifts tried, in order, by a regularized factorization (unit
 /// diagonal scale).
 const REG_LADDER: [f64; 3] = [1e-14, 1e-12, 1e-10];
@@ -69,7 +74,7 @@ pub(crate) struct SplitSchur {
     /// Rows whose pivot came within `pin_ahead` of the pin threshold in the
     /// last refresh; pinned up front in the next one.
     pin_next: Vec<bool>,
-    /// `HF_PIN_AHEAD` (1 = off).
+    /// `HF_PIN_AHEAD` (default `DEFAULT_PIN_AHEAD`; 1 = off).
     pin_ahead: f64,
     /// Seconds of the last refresh: factor (all rounds), W, capacitance; rounds.
     pub(crate) timings: [f64; 4],
@@ -105,7 +110,7 @@ impl SplitSchur {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&v: &f64| v >= 1.0)
-                .unwrap_or(1.0),
+                .unwrap_or(DEFAULT_PIN_AHEAD),
             timings: [0.0; 4],
             probe_residual: 0.0,
             reg_delta: None,
