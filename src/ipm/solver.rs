@@ -1218,6 +1218,8 @@ impl IpmSolver {
         let mut best: Option<(f64, u32)> = None;
         let mut best_vars: Option<Variables> = None;
         let mut no_improve = 0u32;
+        // mu at the last iterate that counted as progress.
+        let mut progress_mu = f64::INFINITY;
 
         // Symmetric-cone initialization at identity scaling.
         self.cones.set_identity_scaling();
@@ -1367,6 +1369,14 @@ impl IpmSolver {
                     .get_or_insert_with(|| Variables::new(self.data.n, self.data.m))
                     .copy_from(&self.variables);
                 no_improve = 0;
+                progress_mu = mu;
+            } else if checked && mu < MU_PROGRESS * progress_mu {
+                // A rejected candidate already meets the IPM's own test, so
+                // its merit (the residuals, at their floor) no longer
+                // measures progress; the check rejected complementarity,
+                // which falls with mu.
+                no_improve = 0;
+                progress_mu = mu;
             } else if best.is_some() {
                 no_improve += 1;
                 let limit = if rejected_status.is_some() && !checked {
@@ -1654,6 +1664,18 @@ const NEAR_MERIT: f64 = 100.0;
 /// Iterations without improving the best iterate near convergence before
 /// the solve stops.
 const STALL_ITERS: u32 = 2;
+/// A rejected candidate whose mu is below this fraction of the mu at the last
+/// progress counts as progress. On the b16 upper-bound model the iterates
+/// meet the IPM's test from iteration 25 with r_prim ~ 1e-10, rejected on
+/// complementarity (4e-7 against 1e-8); the merit stopped improving while mu
+/// still fell by about 0.7 per iteration, and the solve stopped there.
+/// Continuing until the residuals leave the IPM's tolerance took the objective
+/// from 3.1e-7 / 4.1e-7 (struct / index basis) to 4.2e-8 / 7.1e-8 of the
+/// optimum certified by a square-root QR solve. (Letting the solve also
+/// continue past that, on iterates the original-data check sees only within
+/// the requested tolerance, cut complementarity further but let the primal
+/// residual grow, and the objective error went back up to 1.7e-7 / 4.6e-7.)
+const MU_PROGRESS: f64 = 0.8;
 /// The same once the original-data check has rejected a converged iterate,
 /// for an iterate the check does not see (the IPM's own test fails). Such an
 /// iterate can be neither accepted nor kept as the best rejected point, so
