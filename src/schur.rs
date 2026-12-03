@@ -51,6 +51,15 @@ struct Block {
     // row once the block is large enough, which measured faster than the
     // per-row choice there (the cost model only pays off on sparse storage).
     dense_kernel: RowKernel,
+    // Flat copy of the entries for the target contraction `<A_i, M>` of the
+    // GEMM kernel: column-major offset `row + col * side` into `M` and the
+    // coefficient, doubled off the diagonal (singletons: always doubled).
+    // General row `p` owns `tptr[p]..tptr[p + 1]`.
+    tptr: Vec<usize>,
+    tidx: Vec<u32>,
+    tval: Vec<f64>,
+    sidx: Vec<u32>,
+    sval: Vec<f64>,
 }
 
 /// Contraction kernel for one general row `j` of a block, after the F1/F2/F3
@@ -141,6 +150,25 @@ pub(crate) struct SparsePlan {
     /// `HF_SPARSE_GRAM=0` keeps them in the column pass.
     pub(crate) gram: bool,
     small_gram: bool,
+    /// Value positions of the deferred entries, recorded at the first
+    /// assembly with this plan (the entries come in the same order every
+    /// refresh for the same column chunks). `HF_DEFER_CACHE=0` turns it off.
+    deferred_cache: std::sync::Mutex<Option<DeferredCache>>,
+}
+
+/// See `SparsePlan::deferred_cache`.
+struct DeferredCache {
+    bounds: Vec<usize>,
+    lens: Vec<usize>,
+    /// Per chunk list: value position of each entry.
+    pos: Vec<Vec<u32>>,
+    /// Per destination chunk, per source list: entry indices in list order.
+    by_dest: Vec<Vec<Vec<u32>>>,
+}
+
+fn defer_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_DEFER_CACHE").as_deref() != Ok("0"))
 }
 
 pub struct SparseSchur {
@@ -715,6 +743,26 @@ fn build_block(mut rows: Vec<(usize, Entry)>, side: usize) -> Block {
     } else {
         RowKernel::Pairs
     };
+    let mut tptr = Vec::with_capacity(general.len() + 1);
+    let mut tidx = Vec::new();
+    let mut tval = Vec::new();
+    tptr.push(0);
+    for (_, entries) in &general {
+        for a in entries {
+            tidx.push((a.row + a.col * side) as u32);
+            tval.push(if a.row == a.col {
+                a.value
+            } else {
+                2.0 * a.value
+            });
+        }
+        tptr.push(tidx.len());
+    }
+    let sidx = singletons
+        .iter()
+        .map(|(_, a)| (a.row + a.col * side) as u32)
+        .collect();
+    let sval = singletons.iter().map(|(_, a)| 2.0 * a.value).collect();
     Block {
         side,
         dense_kernel,
@@ -723,6 +771,11 @@ fn build_block(mut rows: Vec<(usize, Entry)>, side: usize) -> Block {
         sing_buckets,
         touched,
         kernels,
+        tptr,
+        tidx,
+        tval,
+        sidx,
+        sval,
     }
 }
 
@@ -860,6 +913,91 @@ fn add_deferred(
     if bad.into_inner() {
         return Err(outside());
     }
+    Ok(())
+}
+
+/// `add_deferred` with the value positions cached in the plan: the same
+/// additions in the same order (bitwise the same result), without the binary
+/// search of every entry's row.
+fn add_deferred_cached(
+    cache: &std::sync::Mutex<Option<DeferredCache>>,
+    lists: Vec<Vec<(usize, usize, f64)>>,
+    bounds: &[usize],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &mut [f64],
+    workers: usize,
+) -> Result<()> {
+    let outside = || Error::new("sparse Schur entry outside symbolic pattern");
+    let nch = bounds.len() - 1;
+    let lens: Vec<usize> = lists.iter().map(Vec::len).collect();
+    let mut guard = cache.lock().unwrap();
+    let valid = guard
+        .as_ref()
+        .is_some_and(|c| c.bounds == bounds && c.lens == lens);
+    if !valid {
+        let mut chunk_of = vec![0u32; *bounds.last().unwrap()];
+        for (d, edge) in bounds.windows(2).enumerate() {
+            chunk_of[edge[0]..edge[1]].fill(d as u32);
+        }
+        let mut pos = Vec::with_capacity(lists.len());
+        let mut by_dest = vec![vec![Vec::new(); lists.len()]; nch];
+        for (c, list) in lists.iter().enumerate() {
+            let mut p = Vec::with_capacity(list.len());
+            for (k, &(i, j, _)) in list.iter().enumerate() {
+                let rows = &row_idx[col_ptr[i]..col_ptr[i + 1]];
+                let at = rows.binary_search(&j).map_err(|_| outside())?;
+                p.push((col_ptr[i] + at) as u32);
+                by_dest[chunk_of[i] as usize][c].push(k as u32);
+            }
+            pos.push(p);
+        }
+        *guard = Some(DeferredCache {
+            bounds: bounds.to_vec(),
+            lens,
+            pos,
+            by_dest,
+        });
+    }
+    let cache = guard.as_ref().unwrap();
+    let total: usize = cache.lens.iter().sum();
+    if workers <= 1 || nch <= 1 || total < DEFERRED_PAR_MIN {
+        for (list, pos) in lists.iter().zip(&cache.pos) {
+            for (&(_, _, value), &p) in list.iter().zip(pos) {
+                values[p as usize] += value;
+            }
+        }
+        return Ok(());
+    }
+    let mut dest = Vec::with_capacity(nch);
+    let mut rest: &mut [f64] = values;
+    for edge in bounds.windows(2) {
+        let len = col_ptr[edge[1]] - col_ptr[edge[0]];
+        let (left, right) = std::mem::take(&mut rest).split_at_mut(len);
+        dest.push(std::sync::Mutex::new(left));
+        rest = right;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(nch) {
+            scope.spawn(|| {
+                loop {
+                    let d = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if d >= nch {
+                        break;
+                    }
+                    let mut vals = dest[d].lock().unwrap();
+                    let base = col_ptr[bounds[d]];
+                    for (c, ks) in cache.by_dest[d].iter().enumerate() {
+                        let (list, pos) = (&lists[c], &cache.pos[c]);
+                        for &k in ks {
+                            vals[pos[k as usize] as usize - base] += list[k as usize].2;
+                        }
+                    }
+                }
+            });
+        }
+    });
     Ok(())
 }
 
@@ -1199,6 +1337,11 @@ impl SparseSchur {
                     sing_buckets: Vec::new(),
                     touched: Vec::new(),
                     kernels: Vec::new(),
+                    tptr: Vec::new(),
+                    tidx: Vec::new(),
+                    tval: Vec::new(),
+                    sidx: Vec::new(),
+                    sval: Vec::new(),
                     dense_kernel: block.dense_kernel,
                 };
             }
@@ -1360,6 +1503,7 @@ impl SparseSchur {
             sptr,
             sent,
             cost,
+            deferred_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -1436,6 +1580,7 @@ impl SparseSchur {
             .map(|_| std::sync::Mutex::new(Vec::new()))
             .collect();
         let phase = std::sync::Mutex::new([0.0f64; 6]);
+        let blk_acc = std::sync::Mutex::new(Vec::<(f64, usize)>::new());
         let fill_chunk = |j0: usize,
                           j1: usize,
                           vals: &mut [f64],
@@ -1444,7 +1589,8 @@ impl SparseSchur {
                           g: &mut [f64],
                           cursors: &mut Vec<usize>,
                           deferred: &mut Vec<(usize, usize, f64)>,
-                          tt: &mut [f64; 6]| {
+                          tt: &mut [f64; 6],
+                          bt: &mut [(f64, usize)]| {
             let base = col_ptr[j0];
             for j in j0..j1 {
                 let t0 = std::time::Instant::now();
@@ -1503,17 +1649,28 @@ impl SparseSchur {
                     } else {
                         block.kernels[p]
                     };
+                    let tb = blk_prof_on().then(std::time::Instant::now);
                     if kernel == RowKernel::Pairs {
                         pair_row_into_column(block, blocks[b as usize], p, scratch, deferred);
-                        continue;
-                    }
-                    general_row_values(block, blocks[b as usize], p, kernel, work);
-                    for (i, &value) in row_targets(block, p).zip(&work.vals) {
-                        if i >= j {
-                            scratch[i] += value;
-                        } else {
-                            deferred.push((i, j, value));
+                    } else {
+                        general_row_values(block, blocks[b as usize], p, kernel, work);
+                        for (i, &value) in row_targets(block, p).zip(&work.vals) {
+                            if i >= j {
+                                scratch[i] += value;
+                            } else {
+                                deferred.push((i, j, value));
+                            }
                         }
+                    }
+                    if let Some(tb) = tb {
+                        let ki = match kernel {
+                            RowKernel::Pairs => 0,
+                            RowKernel::Products => 1,
+                            RowKernel::Gemm => 2,
+                        };
+                        let slot = &mut bt[3 * b as usize + ki];
+                        slot.0 += tb.elapsed().as_secs_f64();
+                        slot.1 += 1;
                     }
                 }
                 let t4 = std::time::Instant::now();
@@ -1536,6 +1693,7 @@ impl SparseSchur {
             let mut g = [0.0f64; SMALL_SIDE * (SMALL_SIDE + 1) / 2];
             let mut cursors = Vec::new();
             let mut tt = [0.0f64; 6];
+            let mut bt = vec![(0.0f64, 0usize); 3 * self.blocks.len()];
             for (c, chunk) in chunks.iter().enumerate() {
                 let Some((j0, j1, vals)) = chunk.lock().unwrap().take() else {
                     continue;
@@ -1551,11 +1709,20 @@ impl SparseSchur {
                     &mut cursors,
                     &mut deferred,
                     &mut tt,
+                    &mut bt,
                 );
             }
             let mut total = phase.lock().unwrap();
             for (a, b) in total.iter_mut().zip(tt) {
                 *a += b;
+            }
+            if blk_prof_on() {
+                let mut acc = blk_acc.lock().unwrap();
+                acc.resize(bt.len(), (0.0, 0));
+                for (a, b) in acc.iter_mut().zip(&bt) {
+                    a.0 += b.0;
+                    a.1 += b.1;
+                }
             }
         };
         let t_fill = std::time::Instant::now();
@@ -1570,6 +1737,25 @@ impl SparseSchur {
         }
         let fill_wall = t_fill.elapsed().as_secs_f64();
         drop(chunks);
+        if blk_prof_on() {
+            let acc = blk_acc.into_inner().unwrap();
+            let mut line = format!(
+                "HF_GENBLK gemm={:.4} targets={:.4}",
+                GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+                TGT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9
+            );
+            for (b, block) in self.blocks.iter().enumerate() {
+                let r = &acc[3 * b..3 * b + 3];
+                if r.iter().all(|x| x.1 == 0) {
+                    continue;
+                }
+                line.push_str(&format!(
+                    " b{b}/s{}:P{}/{:.4},F{}/{:.4},G{}/{:.4}",
+                    block.side, r[0].1, r[0].0, r[1].1, r[1].0, r[2].1, r[2].0
+                ));
+            }
+            eprintln!("{line}");
+        }
         // Chunks hold increasing column ranges and each lists its entries in
         // column order, so this order does not depend on the thread count.
         let t5 = std::time::Instant::now();
@@ -1577,7 +1763,19 @@ impl SparseSchur {
             .into_iter()
             .map(|list| list.into_inner().unwrap())
             .collect();
-        add_deferred(lists, &bounds, col_ptr, row_idx, values, workers)?;
+        if defer_cache_on() && values.len() < u32::MAX as usize {
+            add_deferred_cached(
+                &plan.deferred_cache,
+                lists,
+                &bounds,
+                col_ptr,
+                row_idx,
+                values,
+                workers,
+            )?;
+        } else {
+            add_deferred(lists, &bounds, col_ptr, row_idx, values, workers)?;
+        }
         let tt = phase.into_inner().unwrap();
         let mut ph = [0.0; 8];
         ph[..6].copy_from_slice(&tt);
@@ -1832,6 +2030,14 @@ fn general_pair_work(block: &Block) -> usize {
     general.saturating_mul(all)
 }
 
+pub(crate) static GEMM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TGT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn blk_prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_PROF_BLOCKS").is_some())
+}
+
 /// Local-only profiling: `HF_PROF_BLOCKS=1` prints each PSD block's assembly time.
 struct PrintBlock(usize, usize, usize, usize, std::time::Instant);
 impl Drop for PrintBlock {
@@ -1948,6 +2154,33 @@ fn target_values(block: &Block, p: usize, m: impl Fn(usize, usize) -> f64, vals:
                     2.0 * a.value * m(a.row, a.col)
                 }
             })
+            .fold(0.0, |acc, x| acc + x)
+    }));
+}
+
+fn old_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HF_OLD_TARGETS").is_some())
+}
+
+/// `target_values` for a column-major `M` read through the flat offsets
+/// (same products and summation order, so bitwise the same values).
+#[inline]
+fn target_values_flat(block: &Block, p: usize, m: &[f64], vals: &mut Vec<f64>) {
+    let m = &m[..block.side * block.side];
+    vals.extend(
+        block
+            .sidx
+            .iter()
+            .zip(&block.sval)
+            .map(|(&k, &v)| v * m[k as usize]),
+    );
+    let (tidx, tval) = (&block.tidx, &block.tval);
+    vals.extend(block.tptr[p..].windows(2).map(|w| {
+        tidx[w[0]..w[1]]
+            .iter()
+            .zip(&tval[w[0]..w[1]])
+            .map(|(&k, &v)| v * m[k as usize])
             .fold(0.0, |acc, x| acc + x)
     }));
 }
@@ -2120,22 +2353,47 @@ fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
         );
 
         let split = block.singletons.partition_point(|(i, _)| *i < *j);
-        for (i, a) in &block.singletons[..split] {
-            out[(*j, *i)] += 2.0 * a.value * m_buf[a.row + a.col * side];
+        if old_targets() || block.tptr.len() != block.rows.len() + 1 {
+            for (i, a) in &block.singletons[..split] {
+                out[(*j, *i)] += 2.0 * a.value * m_buf[a.row + a.col * side];
+            }
+            let col_j = out.col_as_slice_mut(*j);
+            for (i, a) in &block.singletons[split..] {
+                col_j[*i] += 2.0 * a.value * m_buf[a.row + a.col * side];
+            }
+            for (i, ai) in &block.rows[p..] {
+                let mut value = 0.0;
+                for a in ai {
+                    let m_val = m_buf[a.row + a.col * side];
+                    value += if a.row == a.col {
+                        a.value * m_val
+                    } else {
+                        2.0 * a.value * m_val
+                    };
+                }
+                col_j[*i] += value;
+            }
+            continue;
+        }
+        // Flat offsets (`Block::tidx`): the same products in the same order.
+        let m_buf = &m_buf[..side * side];
+        for ((i, _), (&k, &v)) in block.singletons[..split]
+            .iter()
+            .zip(block.sidx.iter().zip(&block.sval))
+        {
+            out[(*j, *i)] += v * m_buf[k as usize];
         }
         let col_j = out.col_as_slice_mut(*j);
-        for (i, a) in &block.singletons[split..] {
-            col_j[*i] += 2.0 * a.value * m_buf[a.row + a.col * side];
+        for ((i, _), (&k, &v)) in block.singletons[split..]
+            .iter()
+            .zip(block.sidx[split..].iter().zip(&block.sval[split..]))
+        {
+            col_j[*i] += v * m_buf[k as usize];
         }
-        for (i, ai) in &block.rows[p..] {
+        for ((i, _), w) in block.rows[p..].iter().zip(block.tptr[p..].windows(2)) {
             let mut value = 0.0;
-            for a in ai {
-                let m_val = m_buf[a.row + a.col * side];
-                value += if a.row == a.col {
-                    a.value * m_val
-                } else {
-                    2.0 * a.value * m_val
-                };
+            for (&k, &v) in block.tidx[w[0]..w[1]].iter().zip(&block.tval[w[0]..w[1]]) {
+                value += v * m_buf[k as usize];
             }
             col_j[*i] += value;
         }
@@ -2267,6 +2525,7 @@ fn general_row_values(
             u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
         }
         let m = scratch(&mut work.m, side * side);
+        let tg = blk_prof_on().then(std::time::Instant::now);
         triangular_matmul(
             MatMut::from_column_major_slice_mut(m, side, side),
             BlockStructure::TriangularUpper,
@@ -2279,8 +2538,25 @@ fn general_row_values(
             Par::Seq,
         );
         let m = &work.m;
+        let tt = tg.map(|t| {
+            GEMM_NS.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            std::time::Instant::now()
+        });
         // Only the upper triangle is formed; svec entries have row <= col.
-        target_values(block, p, |r, c| m[r + c * side], &mut work.vals);
+        if old_targets() {
+            target_values(block, p, |r, c| m[r + c * side], &mut work.vals);
+        } else {
+            target_values_flat(block, p, m, &mut work.vals);
+        }
+        if let Some(t) = tt {
+            TGT_NS.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     } else {
         let vc = scratch(&mut work.vc, side * mr);
         for (local, &index) in touched.iter().enumerate() {
@@ -3048,6 +3324,32 @@ mod deferred_tests {
                     .zip(&par)
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
+        }
+        // The cached positions: recorded on the first call, reused on the
+        // next ones, bitwise the uncached result at every worker count.
+        for workers in [1, 2, 3, 8] {
+            let cache = std::sync::Mutex::new(None);
+            for _round in 0..3 {
+                let mut cached = base.clone();
+                add_deferred_cached(
+                    &cache,
+                    lists.clone(),
+                    &bounds,
+                    &col_ptr,
+                    &row_idx,
+                    &mut cached,
+                    workers,
+                )
+                .unwrap();
+                assert!(cache.lock().unwrap().is_some());
+                assert!(
+                    serial
+                        .iter()
+                        .zip(&cached)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "workers {workers}"
+                );
+            }
         }
         let mut bad = lists.clone();
         let missing = (0..m)
