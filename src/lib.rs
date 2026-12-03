@@ -20,6 +20,8 @@ mod structured_kkt;
 
 pub mod linalg;
 pub mod schur;
+#[cfg(test)]
+mod schur_golden;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
