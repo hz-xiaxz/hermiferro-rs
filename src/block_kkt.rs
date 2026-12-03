@@ -574,7 +574,9 @@ fn select_sparse(
     let analyse = |k: usize| -> Option<Result<SparseAnalysis>> {
         let mut exclude = vec![false; nblocks];
         for &(b, _) in &scalars[..k] {
-            exclude[b] = true;
+            for q in assembler.scalar_group_blocks(b) {
+                exclude[q] = true;
+            }
         }
         let (col_ptr, row_idx) = row_sets.lower_pattern(&exclude, abort)?;
         Some(SparseAnalysis::from_lower_csc(eq, col_ptr, row_idx))
@@ -686,7 +688,11 @@ fn select_sparse(
     let mut exclude = vec![false; nblocks];
     let mut dense = Vec::with_capacity(k);
     for &(b, _) in &scalars[..k] {
-        exclude[b] = true;
+        // A merged x+/x- group leaves the pattern as one column (scaled by
+        // `scalar_g`), so all of its blocks are excluded.
+        for q in assembler.scalar_group_blocks(b) {
+            exclude[q] = true;
+        }
         let (rows, coef) = assembler.scalar_block_column(b)?;
         dense.push(DenseColumn {
             block: b,
@@ -967,8 +973,11 @@ impl BlockKktBackend {
                 let __t1 = std::time::Instant::now();
                 let blocks = self.scaling.blocks();
                 let mut factored = assembled.and_then(|()| {
-                    st.split
-                        .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                    st.split.factorize(
+                        |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
+                        threads,
+                        schur_log(),
+                    )
                 });
                 crate::prof::add(crate::prof::FACTOR, __t1);
                 // The split solve lost accuracy (or broke down): continue with
@@ -1004,8 +1013,11 @@ impl BlockKktBackend {
                     crate::prof::add(crate::prof::ASSEMBLE, __t0);
                     let __t1 = std::time::Instant::now();
                     factored = assembled.and_then(|()| {
-                        st.split
-                            .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                        st.split.factorize(
+                            |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
+                            threads,
+                            schur_log(),
+                        )
                     });
                     crate::prof::add(crate::prof::FACTOR, __t1);
                 } else if (factored.is_err() || st.split.pinned() > st.pin_limit)
@@ -1036,8 +1048,11 @@ impl BlockKktBackend {
                         crate::prof::add(crate::prof::ASSEMBLE, __t0);
                         let __t1 = std::time::Instant::now();
                         factored = assembled.and_then(|()| {
-                            st.split
-                                .factorize(|b| blocks[b][(0, 0)], threads, schur_log())
+                            st.split.factorize(
+                                |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
+                                threads,
+                                schur_log(),
+                            )
                         });
                         crate::prof::add(crate::prof::FACTOR, __t1);
                     }

@@ -798,6 +798,7 @@ impl DenseCols {
         kptr: &[usize],
         krow: &[usize],
         kval: &[f64],
+        rep: &[usize],
     ) -> Option<Self> {
         if std::env::var("HF_ORTH_DENSE").as_deref() == Ok("0") {
             return None;
@@ -807,7 +808,7 @@ impl DenseCols {
         let mut best: Option<(f64, usize, f64)> = None;
         for (i, tau) in [64usize, 128, 256, 512, 1024, 2048].into_iter().enumerate() {
             let (mut cols, mut union, mut saved) = (0usize, 0usize, 0.0f64);
-            for k in run.clone().filter(|&k| len(k) >= tau) {
+            for k in run.clone().filter(|&k| rep[k] == k && len(k) >= tau) {
                 cols += 1;
                 saved += 1.2 * (len(k) * (len(k) + 1) / 2) as f64;
                 for &j in &krow[kptr[k]..kptr[k + 1]] {
@@ -831,7 +832,7 @@ impl DenseCols {
             }
         }
         let (_, tau, cost) = best?;
-        let ks: Vec<usize> = run.filter(|&k| len(k) >= tau).collect();
+        let ks: Vec<usize> = run.filter(|&k| rep[k] == k && len(k) >= tau).collect();
         let mut rows: Vec<usize> = ks
             .iter()
             .flat_map(|&k| krow[kptr[k]..kptr[k + 1]].iter().copied())

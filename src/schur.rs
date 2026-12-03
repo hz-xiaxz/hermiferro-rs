@@ -216,6 +216,17 @@ struct DiagPart {
     dense: Vec<Option<gram::DenseCols>>,
     /// Whether local coordinate `k` is in a `dense` set.
     dense_k: Vec<bool>,
+    /// Proportional columns (same rows, `a_k = rho_k a_r`, e.g. the x+ / x-
+    /// halves of a free variable) of one run add `(sum_k rho_k^2 h_k) a_r a_r'`
+    /// to the Schur matrix: `rep[k]` is the first coordinate `r` of `k`'s
+    /// group, `rho2[k]` is `rho_k^2`. Members (`rep[k] != k`) are left out of
+    /// `jent` and of the dense Gram columns. `HF_ORTH_MERGE=0` disables.
+    rep: Vec<usize>,
+    rho2: Vec<f64>,
+    /// Groups with more than one coordinate: `groups[g]` lists them, `rep` first.
+    groups: Vec<Vec<usize>>,
+    /// Group index of each representative of a merged group.
+    group_of: std::collections::HashMap<usize, usize>,
 }
 
 impl DiagPart {
@@ -253,16 +264,18 @@ impl DiagPart {
         if d.block_of.is_empty() {
             return DiagPart::default();
         }
+        d.merge_proportional();
         d.jptr.push(0);
         for r in per_row {
-            d.jent.extend(r);
+            d.jent
+                .extend(r.into_iter().filter(|&(k, _, _)| d.rep[k] == k));
             d.jptr.push(d.jent.len());
         }
         d.dense_k = vec![false; d.block_of.len()];
         d.dense = d
             .runs
             .iter()
-            .map(|run| gram::DenseCols::choose(m, run.clone(), &d.kptr, &d.krow, &d.kval))
+            .map(|run| gram::DenseCols::choose(m, run.clone(), &d.kptr, &d.krow, &d.kval, &d.rep))
             .collect();
         for cols in d.dense.iter().flatten() {
             for &k in &cols.ks {
@@ -274,6 +287,106 @@ impl DiagPart {
 
     fn is_fast(&self, block: usize) -> bool {
         self.fast.get(block).copied().unwrap_or(false)
+    }
+
+    /// Finds the groups of proportional coordinates within each run (see `rep`).
+    fn merge_proportional(&mut self) {
+        let n = self.block_of.len();
+        self.rep = (0..n).collect();
+        self.rho2 = vec![1.0; n];
+        if std::env::var("HF_ORTH_MERGE").as_deref() == Ok("0") {
+            return;
+        }
+        for run in self.runs.clone() {
+            let mut first: std::collections::HashMap<(&[usize], Vec<u64>), usize> =
+                std::collections::HashMap::new();
+            for k in run {
+                let (rows, vals) = (
+                    &self.krow[self.kptr[k]..self.kptr[k + 1]],
+                    &self.kval[self.kptr[k]..self.kptr[k + 1]],
+                );
+                if vals.is_empty() || vals[0] == 0.0 || !vals[0].is_finite() {
+                    continue;
+                }
+                let key: Vec<u64> = vals.iter().map(|&v| (v / vals[0]).to_bits()).collect();
+                match first.entry((rows, key)) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(k);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let r = *e.get();
+                        let rv = &self.kval[self.kptr[r]..self.kptr[r + 1]];
+                        let rho = vals[0] / rv[0];
+                        // Exactly proportional only (e.g. rho = -1).
+                        if vals.iter().zip(rv).all(|(&v, &w)| v == rho * w) {
+                            self.rep[k] = r;
+                            self.rho2[k] = rho * rho;
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0..n {
+            let r = self.rep[k];
+            if r != k {
+                let g = match self.group_of.get(&r) {
+                    Some(&g) => g,
+                    None => {
+                        self.groups.push(vec![r]);
+                        self.group_of.insert(r, self.groups.len() - 1);
+                        self.groups.len() - 1
+                    }
+                };
+                self.groups[g].push(k);
+            }
+        }
+        if std::env::var_os("HF_PROF").is_some() {
+            let merged: usize = self.groups.iter().map(|g| g.len() - 1).sum();
+            eprintln!(
+                "HF_ORTH_MERGE {} groups absorb {merged} of {n} scalar coordinates",
+                self.groups.len()
+            );
+        }
+    }
+
+    /// Diagonal scalings of the representatives: `h[k] = sum rho^2 w^2` over
+    /// `k`'s group and `g[k] = sqrt(h[k])` (`w` itself, bitwise, when `k`
+    /// is alone); members get 0.
+    fn scalings(&self, blocks: &[&Matrix]) -> (Vec<f64>, Vec<f64>) {
+        let n = self.block_of.len();
+        let mut g: Vec<f64> = self.block_of.iter().map(|&b| blocks[b][(0, 0)]).collect();
+        let mut h: Vec<f64> = g.iter().map(|&w| w * w).collect();
+        for members in &self.groups {
+            let r = members[0];
+            let mut sum = h[r];
+            for &k in &members[1..] {
+                sum += self.rho2[k] * h[k];
+                h[k] = 0.0;
+                g[k] = 0.0;
+            }
+            h[r] = sum;
+            g[r] = sum.sqrt();
+        }
+        debug_assert_eq!((h.len(), g.len()), (n, n));
+        (h, g)
+    }
+
+    /// Effective scaling `g` of representative block `b` (see `scalings`).
+    fn scalar_g(&self, b: usize, scale: impl Fn(usize) -> f64) -> f64 {
+        let w = scale(b);
+        let Ok(k) = self.block_of.binary_search(&b) else {
+            return w;
+        };
+        let Some(&gi) = self.group_of.get(&k) else {
+            return w;
+        };
+        let members = &self.groups[gi];
+        let mut sum = w * w;
+        for &q in &members[1..] {
+            let wq = scale(self.block_of[q]);
+            sum += self.rho2[q] * (wq * wq);
+        }
+        sum.sqrt()
     }
 
     /// The run whose first block is `block`, if any.
@@ -331,10 +444,7 @@ impl DiagPart {
         out: &mut Matrix,
         workers: usize,
     ) {
-        let w: Vec<f64> = run
-            .clone()
-            .map(|k| blocks[self.block_of[k]][(0, 0)])
-            .collect();
+        let w: Vec<f64> = self.scalings(blocks).1[run.clone()].to_vec();
         let work: usize = run
             .clone()
             .map(|k| {
@@ -343,7 +453,7 @@ impl DiagPart {
             })
             .sum();
         if work < Self::COLUMN_MIN_WORK {
-            for k in run.clone() {
+            for k in run.clone().filter(|&k| self.rep[k] == k) {
                 let wk = w[k - run.start];
                 for p in self.kptr[k]..self.kptr[k + 1] {
                     let (i, a) = (self.krow[p], self.kval[p]);
@@ -1370,8 +1480,30 @@ impl SparseSchur {
             .block_of
             .iter()
             .enumerate()
+            .filter(|&(k, _)| self.diag.rep[k] == k)
             .map(|(k, &b)| (b, self.diag.kptr[k + 1] - self.diag.kptr[k]))
             .collect()
+    }
+
+    /// Blocks of the scalar group that representative block `b` stands for
+    /// (`b` first; just `b` when it was not merged).
+    pub(crate) fn scalar_group_blocks(&self, b: usize) -> Vec<usize> {
+        let Ok(k) = self.diag.block_of.binary_search(&b) else {
+            return vec![b];
+        };
+        match self.diag.group_of.get(&k) {
+            Some(&g) => self.diag.groups[g]
+                .iter()
+                .map(|&q| self.diag.block_of[q])
+                .collect(),
+            None => vec![b],
+        }
+    }
+
+    /// Diagonal scaling of a split scalar column: `sqrt(sum rho^2 w^2)` over
+    /// its merged group (`w` itself for an unmerged block).
+    pub(crate) fn scalar_g(&self, b: usize, scale: impl Fn(usize) -> f64) -> f64 {
+        self.diag.scalar_g(b, scale)
     }
 
     /// Sorted equality rows and coefficients of a scalar block's coordinate.
@@ -1539,15 +1671,7 @@ impl SparseSchur {
                 return Err(Error::new("Schur scaling side mismatch"));
             }
         }
-        let hdiag: Vec<f64> = self
-            .diag
-            .block_of
-            .iter()
-            .map(|&b| {
-                let w = blocks[b][(0, 0)];
-                w * w
-            })
-            .collect();
+        let hdiag: Vec<f64> = self.diag.scalings(&blocks).0;
         let (small_ptr, small_k) = if self.small.is_empty() || plan.small_gram {
             (Vec::new(), Vec::new())
         } else {
@@ -1581,112 +1705,151 @@ impl SparseSchur {
             .collect();
         let phase = std::sync::Mutex::new([0.0f64; 6]);
         let blk_acc = std::sync::Mutex::new(Vec::<(f64, usize)>::new());
-        let fill_chunk = |j0: usize,
-                          j1: usize,
-                          vals: &mut [f64],
-                          scratch: &mut [f64],
-                          work: &mut GeneralRowWork,
-                          g: &mut [f64],
-                          cursors: &mut Vec<usize>,
-                          deferred: &mut Vec<(usize, usize, f64)>,
-                          tt: &mut [f64; 6],
-                          bt: &mut [(f64, usize)]| {
-            let base = col_ptr[j0];
-            for j in j0..j1 {
-                let t0 = std::time::Instant::now();
-                if !self.diag.jptr.is_empty() {
-                    let d = &self.diag;
-                    for &(k, a, pos) in &d.jent[d.jptr[j]..d.jptr[j + 1]] {
-                        if plan.diag_skip[k] || (plan.gram && d.dense_k[k]) {
-                            continue;
-                        }
-                        let s = a * hdiag[k];
-                        for t in d.kptr[k] + pos..d.kptr[k + 1] {
-                            scratch[d.krow[t]] += d.kval[t] * s;
-                        }
-                    }
-                }
-                let t1 = std::time::Instant::now();
-                tt[0] += (t1 - t0).as_secs_f64();
-                if !self.small.is_empty() && !plan.small_gram {
-                    self.small.fill_column(j, &small_ptr, &small_k, scratch, g);
-                }
-                let t2 = std::time::Instant::now();
-                tt[1] += (t2 - t1).as_secs_f64();
-                for &(b, q) in &plan.sent[plan.sptr[j]..plan.sptr[j + 1]] {
-                    let block = &self.blocks[b as usize];
-                    let w = blocks[b as usize];
-                    let (_, bq) = &block.singletons[q as usize];
-                    if block.singletons.len() >= 32 {
-                        // Bucketed by coefficient column, as in the dense path:
-                        // contiguous reads of W instead of four scattered ones.
-                        cursors.clear();
-                        cursors.extend(
-                            block
-                                .sing_buckets
-                                .iter()
-                                .map(|bk| bk.rows.partition_point(|&i| i < j)),
-                        );
-                        accumulate_singleton_col(j, bq, w, &block.sing_buckets, cursors, scratch);
-                        continue;
-                    }
-                    let w_br = w.col_as_slice(bq.row);
-                    let w_bc = w.col_as_slice(bq.col);
-                    let b_val = 2.0 * bq.value;
-                    for (i, a) in &block.singletons[q as usize..] {
-                        let coeff = a.value * b_val;
-                        scratch[*i] +=
-                            coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
-                    }
-                }
-                let t3 = std::time::Instant::now();
-                tt[2] += (t3 - t2).as_secs_f64();
-                for &(b, p) in &plan.gent[plan.gptr[j]..plan.gptr[j + 1]] {
-                    let block = &self.blocks[b as usize];
-                    let p = p as usize;
-                    let kernel = if plan.dense_kernels {
-                        block.dense_kernel
-                    } else {
-                        block.kernels[p]
-                    };
-                    let tb = blk_prof_on().then(std::time::Instant::now);
-                    if kernel == RowKernel::Pairs {
-                        pair_row_into_column(block, blocks[b as usize], p, scratch, deferred);
-                    } else {
-                        general_row_values(block, blocks[b as usize], p, kernel, work);
-                        for (i, &value) in row_targets(block, p).zip(&work.vals) {
-                            if i >= j {
-                                scratch[i] += value;
-                            } else {
-                                deferred.push((i, j, value));
+        let fill_chunk =
+            |j0: usize,
+             j1: usize,
+             vals: &mut [f64],
+             scratch: &mut [f64],
+             work: &mut GeneralRowWork,
+             g: &mut [f64],
+             cursors: &mut Vec<usize>,
+             deferred: &mut Vec<(usize, usize, f64)>,
+             tt: &mut [f64; 6],
+             bt: &mut [(f64, usize)],
+             batches: &mut std::collections::HashMap<u32, GatherBatch>| {
+                let base = col_ptr[j0];
+                for j in j0..j1 {
+                    let t0 = std::time::Instant::now();
+                    if !self.diag.jptr.is_empty() {
+                        let d = &self.diag;
+                        for &(k, a, pos) in &d.jent[d.jptr[j]..d.jptr[j + 1]] {
+                            if plan.diag_skip[k] || (plan.gram && d.dense_k[k]) {
+                                continue;
+                            }
+                            let s = a * hdiag[k];
+                            for t in d.kptr[k] + pos..d.kptr[k + 1] {
+                                scratch[d.krow[t]] += d.kval[t] * s;
                             }
                         }
                     }
-                    if let Some(tb) = tb {
-                        let ki = match kernel {
-                            RowKernel::Pairs => 0,
-                            RowKernel::Products => 1,
-                            RowKernel::Gemm => 2,
-                        };
-                        let slot = &mut bt[3 * b as usize + ki];
-                        slot.0 += tb.elapsed().as_secs_f64();
-                        slot.1 += 1;
+                    let t1 = std::time::Instant::now();
+                    tt[0] += (t1 - t0).as_secs_f64();
+                    if !self.small.is_empty() && !plan.small_gram {
+                        self.small.fill_column(j, &small_ptr, &small_k, scratch, g);
                     }
+                    let t2 = std::time::Instant::now();
+                    tt[1] += (t2 - t1).as_secs_f64();
+                    for &(b, q) in &plan.sent[plan.sptr[j]..plan.sptr[j + 1]] {
+                        let block = &self.blocks[b as usize];
+                        let w = blocks[b as usize];
+                        let (_, bq) = &block.singletons[q as usize];
+                        if block.singletons.len() >= 32 {
+                            // Bucketed by coefficient column, as in the dense path:
+                            // contiguous reads of W instead of four scattered ones.
+                            cursors.clear();
+                            cursors.extend(
+                                block
+                                    .sing_buckets
+                                    .iter()
+                                    .map(|bk| bk.rows.partition_point(|&i| i < j)),
+                            );
+                            accumulate_singleton_col(
+                                j,
+                                bq,
+                                w,
+                                &block.sing_buckets,
+                                cursors,
+                                scratch,
+                            );
+                            continue;
+                        }
+                        let w_br = w.col_as_slice(bq.row);
+                        let w_bc = w.col_as_slice(bq.col);
+                        let b_val = 2.0 * bq.value;
+                        for (i, a) in &block.singletons[q as usize..] {
+                            let coeff = a.value * b_val;
+                            scratch[*i] +=
+                                coeff * (w_br[a.row] * w_bc[a.col] + w_bc[a.row] * w_br[a.col]);
+                        }
+                    }
+                    let t3 = std::time::Instant::now();
+                    tt[2] += (t3 - t2).as_secs_f64();
+                    for &(b, p) in &plan.gent[plan.gptr[j]..plan.gptr[j + 1]] {
+                        let block = &self.blocks[b as usize];
+                        let p = p as usize;
+                        let kernel = if plan.dense_kernels {
+                            block.dense_kernel
+                        } else {
+                            block.kernels[p]
+                        };
+                        let tb = blk_prof_on().then(std::time::Instant::now);
+                        // Consecutive GEMM rows of the block whose columns lie in
+                        // this chunk share one batched target gather.
+                        let batched = kernel == RowKernel::Gemm && gather_batch_on() && {
+                            let bb = batches.entry(b).or_default();
+                            bb.holds(p) || {
+                                let rows = &block.rows;
+                                let mut count = 1;
+                                while count < GATHER_BATCH
+                                    && p + count < rows.len()
+                                    && rows[p + count].0 < j1
+                                    && (plan.dense_kernels
+                                        || block.kernels[p + count] == RowKernel::Gemm)
+                                {
+                                    count += 1;
+                                }
+                                count > 1 && {
+                                    bb.fill(block, blocks[b as usize], p, count, work);
+                                    true
+                                }
+                            }
+                        };
+                        if batched {
+                            let bb = &batches[&b];
+                            for (i, value) in row_targets(block, p).zip(bb.row_values(block, p)) {
+                                if i >= j {
+                                    scratch[i] += value;
+                                } else {
+                                    deferred.push((i, j, value));
+                                }
+                            }
+                        } else if kernel == RowKernel::Pairs {
+                            pair_row_into_column(block, blocks[b as usize], p, scratch, deferred);
+                        } else {
+                            general_row_values(block, blocks[b as usize], p, kernel, work);
+                            for (i, &value) in row_targets(block, p).zip(&work.vals) {
+                                if i >= j {
+                                    scratch[i] += value;
+                                } else {
+                                    deferred.push((i, j, value));
+                                }
+                            }
+                        }
+                        if let Some(tb) = tb {
+                            let ki = match kernel {
+                                RowKernel::Pairs => 0,
+                                RowKernel::Products => 1,
+                                RowKernel::Gemm => 2,
+                            };
+                            let slot = &mut bt[3 * b as usize + ki];
+                            slot.0 += tb.elapsed().as_secs_f64();
+                            slot.1 += 1;
+                        }
+                    }
+                    let t4 = std::time::Instant::now();
+                    tt[3] += (t4 - t3).as_secs_f64();
+                    for t in col_ptr[j]..col_ptr[j + 1] {
+                        let r = row_idx[t];
+                        vals[t - base] = scratch[r];
+                        scratch[r] = 0.0;
+                    }
+                    tt[4] += t4.elapsed().as_secs_f64();
+                    debug_assert!(
+                        scratch.iter().all(|&x| x == 0.0),
+                        "sparse Schur contribution outside the pattern in column {j}"
+                    );
                 }
-                let t4 = std::time::Instant::now();
-                tt[3] += (t4 - t3).as_secs_f64();
-                for t in col_ptr[j]..col_ptr[j + 1] {
-                    let r = row_idx[t];
-                    vals[t - base] = scratch[r];
-                    scratch[r] = 0.0;
-                }
-                tt[4] += t4.elapsed().as_secs_f64();
-                debug_assert!(
-                    scratch.iter().all(|&x| x == 0.0),
-                    "sparse Schur contribution outside the pattern in column {j}"
-                );
-            }
-        };
+            };
         let run_worker = || {
             let mut scratch = vec![0.0; m];
             let mut work = GeneralRowWork::default();
@@ -1694,6 +1857,7 @@ impl SparseSchur {
             let mut cursors = Vec::new();
             let mut tt = [0.0f64; 6];
             let mut bt = vec![(0.0f64, 0usize); 3 * self.blocks.len()];
+            let mut batches = std::collections::HashMap::new();
             for (c, chunk) in chunks.iter().enumerate() {
                 let Some((j0, j1, vals)) = chunk.lock().unwrap().take() else {
                     continue;
@@ -1710,6 +1874,7 @@ impl SparseSchur {
                     &mut deferred,
                     &mut tt,
                     &mut bt,
+                    &mut batches,
                 );
             }
             let mut total = phase.lock().unwrap();
@@ -1816,12 +1981,10 @@ impl SparseSchur {
                 return Err(no_factor());
             }
         }
+        let diag_g = self.diag.scalings(blocks).1;
         for (run, dense) in self.diag.runs.iter().zip(&self.diag.dense) {
             if let Some(cols) = dense {
-                let w: Vec<f64> = run
-                    .clone()
-                    .map(|k| blocks[self.diag.block_of[k]][(0, 0)])
-                    .collect();
+                let w: Vec<f64> = diag_g[run.clone()].to_vec();
                 cols.assemble(&w, run.start, &plan.diag_skip, &mut target, workers)?;
             }
         }
@@ -2297,10 +2460,36 @@ fn accumulate_general_via_gemm(block: &Block, w: &Matrix, out: &mut Matrix) {
     let mut u_buf = Vec::new();
     let mut vt_buf = Vec::new();
     let mut m_buf = vec![0.0; side * side];
+    let batch_on = gather_batch_on() && block.tptr.len() == block.rows.len() + 1;
+    let mut batch = GatherBatch::default();
+    let mut work = GeneralRowWork::default();
 
     for (p, (j, entries)) in block.rows.iter().enumerate() {
         if entries.is_empty() {
             continue;
+        }
+        if batch_on {
+            let count = GATHER_BATCH.min(block.rows.len() - p);
+            if !batch.holds(p) && count > 1 {
+                batch.fill(block, w, p, count, &mut work);
+            }
+            if batch.holds(p) {
+                // Same values as the flat loop below, added in the same order.
+                let split = block.singletons.partition_point(|(i, _)| *i < *j);
+                let mut vals = batch.row_values(block, p);
+                for (i, _) in &block.singletons[..split] {
+                    out[(*j, *i)] += vals.next().unwrap();
+                }
+                let col_j = out.col_as_slice_mut(*j);
+                let targets = block.singletons[split..]
+                    .iter()
+                    .map(|(i, _)| *i)
+                    .chain(block.rows[p..].iter().map(|(i, _)| *i));
+                for (i, v) in targets.zip(vals) {
+                    col_j[i] += v;
+                }
+                continue;
+            }
         }
         for e in entries {
             if slot[e.row] == usize::MAX {
@@ -2421,7 +2610,8 @@ fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix,
             .try_as_col_major_mut()
             .expect("Schur matrix columns are contiguous")
             .as_slice_mut();
-        per_worker[p % workers].push((p, column));
+        // Groups of `GATHER_BATCH` consecutive rows share a batched gather.
+        per_worker[(p / GATHER_BATCH) % workers].push((p, column));
         rest = tail;
         offset = *j + 1;
     }
@@ -2431,10 +2621,23 @@ fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix,
             .map(|rows| {
                 scope.spawn(move || {
                     let mut work = GeneralRowWork::default();
+                    let mut batch = GatherBatch::default();
+                    let batched = block.dense_kernel == RowKernel::Gemm && gather_batch_on();
                     let mut deferred = Vec::new();
                     for (p, column) in rows {
-                        general_row_values(block, w, p, block.dense_kernel, &mut work);
                         let j = block.rows[p].0;
+                        if batched && !batch.holds(p) {
+                            let end = ((p / GATHER_BATCH + 1) * GATHER_BATCH).min(block.rows.len());
+                            if end - p > 1 {
+                                batch.fill(block, w, p, end - p, &mut work);
+                            }
+                        }
+                        if batched && batch.holds(p) {
+                            work.vals.clear();
+                            work.vals.extend(batch.row_values(block, p));
+                        } else {
+                            general_row_values(block, w, p, block.dense_kernel, &mut work);
+                        }
                         for (i, &value) in row_targets(block, p).zip(&work.vals) {
                             if i >= j {
                                 column[i] += value;
@@ -2459,42 +2662,16 @@ fn accumulate_general_rows_parallel(block: &Block, w: &Matrix, out: &mut Matrix,
     }
 }
 
-/// Fill `work.vals` with the contributions of general row `p` of the block to
-/// its `row_targets`, using `kernel`.
-fn general_row_values(
-    block: &Block,
-    w: &Matrix,
-    p: usize,
-    kernel: RowKernel,
-    work: &mut GeneralRowWork,
-) {
+/// `V = A_p W` on the touched rows `T` of general row `p`, row-major
+/// `|T| x side` in `work.vt`; returns `|T|`. Off-diagonal entries are symmetric.
+fn touched_times_w(block: &Block, w: &Matrix, p: usize, work: &mut GeneralRowWork) -> usize {
     let side = block.side;
     let entries = &block.rows[p].1;
     let touched = &block.touched[p];
-    work.vals.clear();
-    if kernel == RowKernel::Pairs {
-        work.vals.extend(block.singletons.iter().map(|(_, a)| {
-            entries
-                .iter()
-                .map(|b| pair_contraction(a, b, w))
-                .fold(0.0, |acc, x| acc + x)
-        }));
-        work.vals.extend(block.rows[p..].iter().map(|(_, ai)| {
-            let mut value = 0.0;
-            for a in ai {
-                for b in entries {
-                    value += pair_contraction(a, b, w);
-                }
-            }
-            value
-        }));
-        return;
-    }
     if work.slot.len() != side {
         work.slot.clear();
         work.slot.resize(side, usize::MAX);
     }
-    // V = A_j W on the touched rows T. Off-diagonal entries are symmetric.
     let mr = touched.len();
     for (local, &index) in touched.iter().enumerate() {
         work.slot[index] = local;
@@ -2518,25 +2695,164 @@ fn general_row_values(
     for &index in touched {
         work.slot[index] = usize::MAX;
     }
-    // Every entry of u (and vc) is overwritten below, so reuse without zeroing.
+    mr
+}
+
+/// Upper triangle of `M = W A_p W` (column-major `side x side`) in `work.m`
+/// by one triangular GEMM `W[:, T] (A_p W)[T, :]`.
+fn gemm_row_m(block: &Block, w: &Matrix, p: usize, work: &mut GeneralRowWork) {
+    let side = block.side;
+    let touched = &block.touched[p];
+    let mr = touched_times_w(block, w, p, work);
+    // Every entry of u is overwritten, so reuse without zeroing.
     let u = scratch(&mut work.u, side * mr);
-    if kernel == RowKernel::Gemm {
-        for (local, &index) in touched.iter().enumerate() {
-            u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
-        }
-        let m = scratch(&mut work.m, side * side);
+    for (local, &index) in touched.iter().enumerate() {
+        u[local * side..(local + 1) * side].copy_from_slice(w.col_as_slice(index));
+    }
+    let m = scratch(&mut work.m, side * side);
+    triangular_matmul(
+        MatMut::from_column_major_slice_mut(m, side, side),
+        BlockStructure::TriangularUpper,
+        Accum::Replace,
+        MatRef::from_column_major_slice(&work.u[..side * mr], side, mr),
+        BlockStructure::Rectangular,
+        MatRef::from_row_major_slice(&work.vt[..mr * side], mr, side),
+        BlockStructure::Rectangular,
+        1.0,
+        Par::Seq,
+    );
+}
+
+/// Rows per batched target gather.
+const GATHER_BATCH: usize = 8;
+
+fn gather_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_GATHER_BATCH").as_deref() != Ok("0") && !old_targets())
+}
+
+/// Target values of up to `GATHER_BATCH` consecutive GEMM rows `p0..p0 + count`
+/// of one block, from one pass over the flat target lists. Slot `t` of target
+/// `q` (singletons first, then general rows `p0..`) is `vals[q * B + t]`.
+/// Each slot sums the same products in the same order as
+/// `target_values_flat`, so the values are bitwise the per-row ones.
+#[derive(Default)]
+struct GatherBatch {
+    p0: usize,
+    count: usize,
+    mb: Vec<f64>,
+    vals: Vec<f64>,
+}
+
+impl GatherBatch {
+    fn fill(
+        &mut self,
+        block: &Block,
+        w: &Matrix,
+        p0: usize,
+        count: usize,
+        work: &mut GeneralRowWork,
+    ) {
+        const B: usize = GATHER_BATCH;
+        let side2 = block.side * block.side;
         let tg = blk_prof_on().then(std::time::Instant::now);
-        triangular_matmul(
-            MatMut::from_column_major_slice_mut(m, side, side),
-            BlockStructure::TriangularUpper,
-            Accum::Replace,
-            MatRef::from_column_major_slice(u, side, mr),
-            BlockStructure::Rectangular,
-            MatRef::from_row_major_slice(&work.vt[..mr * side], mr, side),
-            BlockStructure::Rectangular,
-            1.0,
-            Par::Seq,
-        );
+        self.mb.clear();
+        self.mb.resize(side2 * B, 0.0);
+        for t in 0..count {
+            gemm_row_m(block, w, p0 + t, work);
+            for (dst, &src) in self.mb.iter_mut().skip(t).step_by(B).zip(&work.m[..side2]) {
+                *dst = src;
+            }
+        }
+        let tt = tg.map(|t| {
+            GEMM_NS.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            std::time::Instant::now()
+        });
+        let mb = &self.mb;
+        let slot = |k: u32| -> &[f64; B] {
+            let k = k as usize * B;
+            mb[k..k + B].try_into().unwrap()
+        };
+        let rows = block.rows.len();
+        self.vals.clear();
+        self.vals.reserve((block.singletons.len() + rows - p0) * B);
+        for (&k, &v) in block.sidx.iter().zip(&block.sval) {
+            let m = slot(k);
+            self.vals.extend((0..B).map(|t| v * m[t]));
+        }
+        let (tidx, tval) = (&block.tidx, &block.tval);
+        for r in p0..rows {
+            let mut acc = [0.0f64; B];
+            for e in block.tptr[r]..block.tptr[r + 1] {
+                let (m, v) = (slot(tidx[e]), tval[e]);
+                for t in 0..B {
+                    acc[t] += v * m[t];
+                }
+            }
+            self.vals.extend_from_slice(&acc);
+        }
+        self.p0 = p0;
+        self.count = count;
+        if let Some(t) = tt {
+            TGT_NS.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Values of row `p` (in the batch) in `row_targets` order.
+    fn row_values<'a>(&'a self, block: &Block, p: usize) -> impl Iterator<Item = f64> + 'a {
+        const B: usize = GATHER_BATCH;
+        let t = p - self.p0;
+        let ns = block.singletons.len();
+        let general = block.rows.len() - p;
+        (0..ns)
+            .chain((0..general).map(move |i| ns + t + i))
+            .map(move |q| self.vals[q * B + t])
+    }
+
+    fn holds(&self, p: usize) -> bool {
+        self.count > 0 && (self.p0..self.p0 + self.count).contains(&p)
+    }
+}
+
+/// Fill `work.vals` with the contributions of general row `p` of the block to
+/// its `row_targets`, using `kernel`.
+fn general_row_values(
+    block: &Block,
+    w: &Matrix,
+    p: usize,
+    kernel: RowKernel,
+    work: &mut GeneralRowWork,
+) {
+    let side = block.side;
+    let entries = &block.rows[p].1;
+    work.vals.clear();
+    if kernel == RowKernel::Pairs {
+        work.vals.extend(block.singletons.iter().map(|(_, a)| {
+            entries
+                .iter()
+                .map(|b| pair_contraction(a, b, w))
+                .fold(0.0, |acc, x| acc + x)
+        }));
+        work.vals.extend(block.rows[p..].iter().map(|(_, ai)| {
+            let mut value = 0.0;
+            for a in ai {
+                for b in entries {
+                    value += pair_contraction(a, b, w);
+                }
+            }
+            value
+        }));
+        return;
+    }
+    if kernel == RowKernel::Gemm {
+        let tg = blk_prof_on().then(std::time::Instant::now);
+        gemm_row_m(block, w, p, work);
         let m = &work.m;
         let tt = tg.map(|t| {
             GEMM_NS.fetch_add(
@@ -2558,6 +2874,9 @@ fn general_row_values(
             );
         }
     } else {
+        let touched = &block.touched[p];
+        let mr = touched_times_w(block, w, p, work);
+        let u = scratch(&mut work.u, side * mr);
         let vc = scratch(&mut work.vc, side * mr);
         for (local, &index) in touched.iter().enumerate() {
             let row = &work.vt[local * side..(local + 1) * side];
@@ -3177,6 +3496,38 @@ mod lower_tests {
     }
 
     #[test]
+    fn batched_gather_is_bitwise_the_per_row_gather() {
+        let (form, scaling) = split_assembly_fixture();
+        let kernel = SparseSchur::new(&form).unwrap();
+        let mut checked = 0;
+        for (b, block) in kernel.blocks.iter().enumerate() {
+            let rows = block.rows.len();
+            if rows < 2 || block.tptr.is_empty() {
+                continue;
+            }
+            let w = &scaling.blocks()[b];
+            let mut work = GeneralRowWork::default();
+            let mut batch = GatherBatch::default();
+            for p0 in 0..rows {
+                let count = GATHER_BATCH.min(rows - p0);
+                batch.fill(block, w, p0, count, &mut work);
+                for p in p0..p0 + count {
+                    assert!(batch.holds(p));
+                    general_row_values(block, w, p, RowKernel::Gemm, &mut work);
+                    let batched: Vec<f64> = batch.row_values(block, p).collect();
+                    assert_eq!(batched.len(), work.vals.len());
+                    for (a, e) in batched.iter().zip(&work.vals) {
+                        assert_eq!(a.to_bits(), e.to_bits(), "block {b} p0 {p0} p {p}");
+                    }
+                    checked += 1;
+                }
+                assert!(!batch.holds(p0 + count));
+            }
+        }
+        assert!(checked > 100, "{checked}");
+    }
+
+    #[test]
     fn parallel_sparse_assembly_matches_dense_with_and_without_dense_columns() {
         let (form, scaling) = split_assembly_fixture();
         let kernel = SparseSchur::new(&form).unwrap();
@@ -3257,6 +3608,180 @@ mod lower_tests {
         let mut bad = vec![false; nb];
         bad[0] = true;
         assert!(kernel.sparse_plan(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod orth_merge_tests {
+    use super::*;
+
+    /// A side-3 block, 400 scalar coordinates in x+/x- pairs, a side-2 block.
+    /// Odd coordinate `k` copies `k - 1` times -1 (0.5 when `k % 8 == 1`),
+    /// except `k % 16 == 15`, which has the same rows but is not proportional.
+    /// Pairs with `(k / 2) % 20 == 0` touch most rows.
+    fn pair_fixture() -> (BlockPsdEquality, PsdBlockDiagonal) {
+        let m = 120;
+        let blocks: Vec<usize> = [vec![3], vec![1; 400], vec![2]].concat();
+        let ncols: usize = blocks.iter().map(|&n| n * (n + 1) / 2).sum();
+        let mut b_matrix = crate::SparseCoo {
+            shape: [m, ncols],
+            row: Vec::new(),
+            col: Vec::new(),
+            value: Vec::new(),
+        };
+        for col in 0..ncols {
+            let scalar = (6..406).contains(&col);
+            let (base, k) = if scalar {
+                (6 + (col - 6) / 2 * 2, col - 6)
+            } else {
+                (col, 0)
+            };
+            for row in 0..m {
+                let h = (row * 2_654_435_761 + base * 40_503 + 17) % 1_000_003 % 97;
+                let cut = if scalar && (k / 2) % 20 == 0 { 80 } else { 25 };
+                if h < cut {
+                    let mut v = (h as f64 - 12.) / 7.;
+                    if v == 0.0 {
+                        v = 0.25;
+                    }
+                    if scalar && k % 2 == 1 {
+                        v *= if k % 8 == 1 { 0.5 } else { -1.0 };
+                        if k % 16 == 15
+                            && row
+                                == (0..m)
+                                    .find(|&r| {
+                                        (r * 2_654_435_761 + base * 40_503 + 17) % 1_000_003 % 97
+                                            < cut
+                                    })
+                                    .unwrap()
+                        {
+                            v *= 1.5;
+                        }
+                    }
+                    b_matrix.row.push(row);
+                    b_matrix.col.push(col);
+                    b_matrix.value.push(v);
+                }
+            }
+        }
+        let form = BlockPsdEquality {
+            b_matrix,
+            b: vec![0.; m],
+            c: vec![0.; ncols],
+            scales: crate::expected_scales(&blocks, ncols).unwrap(),
+            blocks: blocks.clone(),
+            objective_offset: 0.,
+            source_objective_sign: 1,
+        };
+        let mut scaling = PsdBlockDiagonal::identity(&blocks).unwrap();
+        for (b, &n) in blocks.iter().enumerate() {
+            let values: Vec<_> = (0..n * n)
+                .map(|t| {
+                    let (i, j) = (t % n, t / n);
+                    let off = 0.1 / (1 + i + j) as f64;
+                    if i == j {
+                        0.4 + (b % 11) as f64 / 7. + off
+                    } else {
+                        off
+                    }
+                })
+                .collect();
+            scaling.set_block_column_major(b, &values).unwrap();
+        }
+        (form, scaling)
+    }
+
+    #[test]
+    fn merged_orthant_pairs_match_reference_dense_and_split() {
+        if std::env::var("HF_ORTH_MERGE").as_deref() == Ok("0") {
+            return;
+        }
+        let (form, scaling) = pair_fixture();
+        let m = form.b.len();
+        let kernel = SparseSchur::new(&form).unwrap();
+        let diag = &kernel.diag;
+        // Pairs merge (scalar k sits at block k + 1); the perturbed ones do not.
+        assert_eq!(diag.block_of.len(), 400);
+        for k in 0..400 {
+            let merged = k % 2 == 1 && k % 16 != 15;
+            assert_eq!(diag.rep[k], if merged { k - 1 } else { k }, "k={k}");
+            if merged {
+                let rho = if k % 8 == 1 { 0.25 } else { 1.0 };
+                assert_eq!(diag.rho2[k], rho);
+            }
+        }
+        assert_eq!(kernel.scalar_blocks().len(), 400 - 175);
+        let mut reference = Matrix::zeros(m, m);
+        kernel
+            .assemble_blocks_into(&scaling, &mut reference)
+            .unwrap();
+        let close = |a: f64, e: f64| (a - e).abs() <= 1e-12 * (1.0 + e.abs());
+        for threads in [1usize, 3, 8] {
+            let mut lower = Matrix::zeros(m, m);
+            kernel
+                .assemble_blocks_lower_parallel_into(&scaling, &mut lower, threads)
+                .unwrap();
+            for j in 0..m {
+                for i in j..m {
+                    assert!(
+                        close(lower[(i, j)], reference[(i, j)]),
+                        "threads={threads} ({i},{j}): {} vs {}",
+                        lower[(i, j)],
+                        reference[(i, j)]
+                    );
+                }
+            }
+        }
+        // Split off the three longest scalar groups as Woodbury columns
+        // scaled by `scalar_g`.
+        let mut scalars = kernel.scalar_blocks();
+        scalars.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let split: Vec<usize> = scalars[..3].iter().map(|s| s.0).collect();
+        let mut exclude = vec![false; kernel.block_count()];
+        for &b in &split {
+            let group = kernel.scalar_group_blocks(b);
+            assert_eq!(group[0], b);
+            assert_eq!(group.len(), 2, "longest columns are merged pairs");
+            for q in group {
+                exclude[q] = true;
+            }
+        }
+        let col_rows = kernel.row_cooccurrence_excluding(&exclude, None).unwrap();
+        let plan = kernel.sparse_plan(&exclude).unwrap();
+        let mut solver =
+            crate::schur_factor::SparseSchurSolver::try_new(m, &col_rows, MAX_SCHUR_BYTES, 1)
+                .unwrap();
+        let (col_ptr, row_idx, values) = solver.pattern_and_values_mut();
+        kernel
+            .assemble_sparse_parallel(&plan, &scaling, col_ptr, row_idx, values, 3)
+            .unwrap();
+        let mut full = Matrix::zeros(m, m);
+        for j in 0..m {
+            for t in col_ptr[j]..col_ptr[j + 1] {
+                full[(row_idx[t], j)] = values[t];
+            }
+        }
+        for &b in &split {
+            let (rows, coef) = kernel.scalar_block_column(b).unwrap();
+            let g = kernel.scalar_g(b, |q| scaling.blocks()[q][(0, 0)]);
+            for (p, &i) in rows.iter().enumerate() {
+                for (q, &j) in rows.iter().enumerate() {
+                    if i >= j {
+                        full[(i, j)] += coef[p] * coef[q] * g * g;
+                    }
+                }
+            }
+        }
+        for j in 0..m {
+            for i in j..m {
+                assert!(
+                    close(full[(i, j)], reference[(i, j)]),
+                    "split ({i},{j}): {} vs {}",
+                    full[(i, j)],
+                    reference[(i, j)]
+                );
+            }
+        }
     }
 }
 
