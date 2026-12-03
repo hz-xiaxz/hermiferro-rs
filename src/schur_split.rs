@@ -150,6 +150,12 @@ impl SplitSchur {
         self.reg_delta = Some(0.0);
     }
 
+    /// Test hook: pin threshold of the scaled pivots.
+    #[cfg(test)]
+    pub(crate) fn set_pin_eps(&mut self, eps: f64) {
+        self.pin_eps = eps;
+    }
+
     pub(crate) fn is_regularized(&self) -> bool {
         self.reg_delta.is_some()
     }
