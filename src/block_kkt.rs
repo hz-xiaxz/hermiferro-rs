@@ -347,7 +347,9 @@ pub(crate) struct SparseStorage {
 /// where it is predicted to beat dense storage, else dense storage. On
 /// pw_P3_n (10121 rows, 16 split-off columns) its last six iterations took
 /// 8.7 s dense and take about 3 s unsplit, with the same iterates
-/// (Intel Xeon w9-3595X, 16 threads). `HF_UNSPLIT=0` goes to dense directly (A/B).
+/// (Intel Xeon w9-3595X, 16 threads). Without split-off columns the pattern
+/// is refactored regularized in place instead (fixed-w problems: 1.5-1.8x
+/// faster than the dense endgame at 4 threads).
 const PIN_LIMIT: usize = 16;
 
 /// How the block Schur storage is chosen.
@@ -553,7 +555,7 @@ fn select_sparse(
     let abort = (dense_fits && options.mode == SchurMode::Auto).then_some(dense_lower / 2);
     let plan0 = assembler.sparse_plan(&[]).ok()?;
     let asm_work = plan0.work;
-    let gram_ns = if plan0.gram { assembler.gram_ns() } else { 0.0 };
+    let gram_ns = assembler.gram_ns();
     if schur_log() {
         eprintln!(
             "HF_SCHUR m={eq} assembly work {asm_work:.3e}, Gram parts {:.4}s one core, deferred entries {}",
@@ -706,7 +708,7 @@ fn select_sparse(
     let plan = assembler.sparse_plan(&exclude).ok()?;
     // Only where the unsplit factor is predicted to beat dense storage (or
     // sparse storage is forced).
-    let unsplit = if k > 0 && std::env::var("HF_UNSPLIT").as_deref() != Ok("0") {
+    let unsplit = if k > 0 {
         unsplit
             .filter(|(c, _)| options.mode == SchurMode::Sparse || !dense_fits || *c < dense_cost)
             .and_then(|(_, a)| {
@@ -933,142 +935,81 @@ impl BlockKktBackend {
                 crate::prof::add(crate::prof::FACTOR, __t1);
             }
             SchurStorage::Sparse(st) if st.sticky_dense => {
-                let threads = self.threads;
-                let __t0 = std::time::Instant::now();
-                let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                self.assembler.assemble_blocks_lower_parallel_into(
-                    &self.scaling,
-                    schur,
-                    threads,
-                )?;
-                crate::prof::add(crate::prof::ASSEMBLE, __t0);
-                let __t1 = std::time::Instant::now();
-                let schur = st.fallback.take().expect("assembled Schur buffer");
-                st.fallback_factor = Some(factor_dense_schur(
+                dense_fallback(
                     &self.assembler,
                     &self.scaling,
-                    schur,
-                    threads,
+                    st,
+                    self.threads,
                     &mut self.dense_delta,
-                )?);
-                crate::prof::add(crate::prof::FACTOR, __t1);
-                st.dense_active = true;
+                )?;
             }
             SchurStorage::Sparse(st) => {
                 let threads = self.threads;
-                let __t0 = std::time::Instant::now();
-                let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
-                // A failed assembly (a Gram kernel's scaling block without a
-                // Cholesky factor) takes the same dense fallback as a failed
-                // factorization.
-                let assembled = self.assembler.assemble_sparse_parallel(
-                    &st.plan,
-                    &self.scaling,
-                    col_ptr,
-                    row_idx,
-                    values,
-                    threads,
-                );
-                crate::prof::add(crate::prof::ASSEMBLE, __t0);
-                let __t1 = std::time::Instant::now();
-                let blocks = self.scaling.blocks();
-                let mut factored = assembled.and_then(|()| {
-                    st.split.factorize(
-                        |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
-                        threads,
-                        schur_log(),
-                    )
-                });
-                crate::prof::add(crate::prof::FACTOR, __t1);
-                // The split solve lost accuracy (or broke down): continue with
-                // the unsplit sparse factor, which has no Woodbury step for the
-                // dense columns, before resorting to dense storage.
-                // Without split-off columns the pattern already is the unsplit
-                // one: past the pin limit, refactor it regularized in place
-                // (the same remedy as `unsplit`, which is only kept for k > 0)
-                // instead of falling back to dense storage.
-                if (factored.is_err() || st.split.pinned() > st.pin_limit)
-                    && st.split.dense.is_empty()
-                    && !st.split.is_regularized()
-                    && std::env::var("HF_UNSPLIT").as_deref() != Ok("0")
-                {
+                let (mut factored, asm) =
+                    assemble_and_factor_sparse(&self.assembler, &self.scaling, st, threads);
+                let past_limit = |st: &SparseStorage, f: &Result<()>| {
+                    f.is_err() || st.split.pinned() > st.pin_limit
+                };
+                if past_limit(st, &factored) && !st.split.is_regularized() {
                     let pinned = st.split.pinned();
-                    st.split.set_regularized();
-                    if schur_log() {
-                        eprintln!(
-                            "HF_SCHUR regularizing the sparse factor: {pinned} pinned rows > {} or failed factor",
-                            st.pin_limit
-                        );
-                    }
-                    let __t0 = std::time::Instant::now();
-                    let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
-                    let assembled = self.assembler.assemble_sparse_parallel(
-                        &st.plan,
-                        &self.scaling,
-                        col_ptr,
-                        row_idx,
-                        values,
-                        threads,
-                    );
-                    crate::prof::add(crate::prof::ASSEMBLE, __t0);
-                    let __t1 = std::time::Instant::now();
-                    factored = assembled.and_then(|()| {
-                        st.split.factorize(
-                            |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
-                            threads,
-                            schur_log(),
-                        )
-                    });
-                    crate::prof::add(crate::prof::FACTOR, __t1);
-                } else if (factored.is_err() || st.split.pinned() > st.pin_limit)
-                    && let Some((analysis, plan)) = st.unsplit.take()
-                {
-                    let pinned = st.split.pinned();
-                    st.split.release();
-                    if let Ok(solver) = SparseSchurSolver::from_analysis(analysis, st.max_bytes) {
-                        st.split = SplitSchur::new(solver, Vec::new(), eq);
+                    if st.split.dense.is_empty() {
+                        // Without split-off columns the pattern already is the
+                        // unsplit one: refactor it regularized in place.
                         st.split.set_regularized();
-                        st.plan = plan;
                         if schur_log() {
                             eprintln!(
-                                "HF_SCHUR switching to unsplit sparse: {pinned} pinned rows > {} or failed factor",
+                                "HF_SCHUR regularizing the sparse factor: {pinned} pinned rows > {} or failed factor",
                                 st.pin_limit
                             );
                         }
-                        let __t0 = std::time::Instant::now();
-                        let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
-                        let assembled = self.assembler.assemble_sparse_parallel(
-                            &st.plan,
-                            &self.scaling,
-                            col_ptr,
-                            row_idx,
-                            values,
-                            threads,
-                        );
-                        crate::prof::add(crate::prof::ASSEMBLE, __t0);
-                        let __t1 = std::time::Instant::now();
-                        factored = assembled.and_then(|()| {
-                            st.split.factorize(
-                                |b| self.assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
+                        factored =
+                            assemble_and_factor_sparse(&self.assembler, &self.scaling, st, threads)
+                                .0;
+                    } else if let Some((analysis, plan)) = st.unsplit.take() {
+                        // The split solve lost accuracy (or broke down): continue
+                        // with the unsplit sparse factor, which has no Woodbury
+                        // step for the dense columns, before resorting to dense
+                        // storage.
+                        st.split.release();
+                        if let Ok(solver) = SparseSchurSolver::from_analysis(analysis, st.max_bytes)
+                        {
+                            st.split = SplitSchur::new(solver, Vec::new(), eq);
+                            st.split.set_regularized();
+                            st.plan = plan;
+                            if schur_log() {
+                                eprintln!(
+                                    "HF_SCHUR switching to unsplit sparse: {pinned} pinned rows > {} or failed factor",
+                                    st.pin_limit
+                                );
+                            }
+                            factored = assemble_and_factor_sparse(
+                                &self.assembler,
+                                &self.scaling,
+                                st,
                                 threads,
-                                schur_log(),
                             )
-                        });
-                        crate::prof::add(crate::prof::FACTOR, __t1);
+                            .0;
+                        }
                     }
                 }
                 if schur_log() {
                     let t = st.split.timings;
                     let ph = *self.assembler.last_phase.lock().unwrap();
                     eprintln!(
-                        "HF_SCHUR phases: scalar {:.3} small {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3} fill_wall {:.3}",
-                        ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[7]
+                        "HF_SCHUR phases: scalar {:.3} singleton {:.3} general {:.3} gather {:.3} deferred {:.3} gram {:.3} fill_wall {:.3}",
+                        ph.scalar,
+                        ph.singleton,
+                        ph.general,
+                        ph.gather,
+                        ph.deferred,
+                        ph.gram,
+                        ph.fill_wall
                     );
                     eprintln!(
                         "HF_SCHUR refresh: rank {} pinned {} asm {:.3} factor {:.3} (+{} rounds) W {:.3} C {:.3} probe {:.1e} {}",
                         st.split.rank(),
                         st.split.pinned(),
-                        __t0.elapsed().as_secs_f64() - __t1.elapsed().as_secs_f64(),
+                        asm,
                         t[0],
                         t[3],
                         t[1],
@@ -1106,25 +1047,13 @@ impl BlockKktBackend {
                         }
                     }
                     st.fallbacks += 1;
-                    let __t0 = std::time::Instant::now();
-                    let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
-                    self.assembler.assemble_blocks_lower_parallel_into(
-                        &self.scaling,
-                        schur,
-                        threads,
-                    )?;
-                    crate::prof::add(crate::prof::ASSEMBLE, __t0);
-                    let __t1 = std::time::Instant::now();
-                    let schur = st.fallback.take().expect("assembled Schur buffer");
-                    st.fallback_factor = Some(factor_dense_schur(
+                    dense_fallback(
                         &self.assembler,
                         &self.scaling,
-                        schur,
+                        st,
                         threads,
                         &mut self.dense_delta,
-                    )?);
-                    st.dense_active = true;
-                    crate::prof::add(crate::prof::FACTOR, __t1);
+                    )?;
                 } else {
                     factored?;
                 }
@@ -1132,6 +1061,63 @@ impl BlockKktBackend {
         }
         Ok(())
     }
+}
+
+/// Assembles `M_s` into the sparse storage's pattern and factors it; returns
+/// the factorization result and the assembly time. A failed assembly (a Gram
+/// kernel's scaling block without a Cholesky factor) fails like a failed
+/// factorization, so the caller takes the same fallback.
+fn assemble_and_factor_sparse(
+    assembler: &SparseSchur,
+    scaling: &PsdBlockDiagonal,
+    st: &mut SparseStorage,
+    threads: usize,
+) -> (Result<()>, f64) {
+    let t0 = std::time::Instant::now();
+    let (col_ptr, row_idx, values) = st.split.sparse.pattern_and_values_mut();
+    let assembled =
+        assembler.assemble_sparse_parallel(&st.plan, scaling, col_ptr, row_idx, values, threads);
+    crate::prof::add(crate::prof::ASSEMBLE, t0);
+    let asm = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let blocks = scaling.blocks();
+    let factored = assembled.and_then(|()| {
+        st.split.factorize(
+            |b| assembler.scalar_g(b, |q| blocks[q][(0, 0)]),
+            threads,
+            schur_log(),
+        )
+    });
+    crate::prof::add(crate::prof::FACTOR, t1);
+    (factored, asm)
+}
+
+/// Assembles and factors the dense Schur matrix in the sparse storage's
+/// fallback buffer, for a refresh the sparse factor cannot serve.
+fn dense_fallback(
+    assembler: &SparseSchur,
+    scaling: &PsdBlockDiagonal,
+    st: &mut SparseStorage,
+    threads: usize,
+    dense_delta: &mut f64,
+) -> Result<()> {
+    let eq = assembler.equality_rows();
+    let t0 = std::time::Instant::now();
+    let schur = st.fallback.get_or_insert_with(|| Matrix::zeros(eq, eq));
+    assembler.assemble_blocks_lower_parallel_into(scaling, schur, threads)?;
+    crate::prof::add(crate::prof::ASSEMBLE, t0);
+    let t1 = std::time::Instant::now();
+    let schur = st.fallback.take().expect("assembled Schur buffer");
+    st.fallback_factor = Some(factor_dense_schur(
+        assembler,
+        scaling,
+        schur,
+        threads,
+        dense_delta,
+    )?);
+    crate::prof::add(crate::prof::FACTOR, t1);
+    st.dense_active = true;
+    Ok(())
 }
 
 impl SchurBackend for BlockKktBackend {

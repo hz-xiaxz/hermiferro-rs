@@ -14,7 +14,9 @@
 //! `j0..j1`. Panels therefore run on any number of threads without locks, and
 //! because the panel partition does not depend on the thread count, the result
 //! is bitwise identical for every thread count.
-use super::{Block, Entry, Matrix};
+use super::block::{Block, Entry, RowKernel};
+use super::par;
+use crate::linalg::Matrix;
 use crate::{Error, Result};
 use colmat::{Accum, MatMut, MatRef, Par};
 
@@ -73,9 +75,6 @@ impl Col<'_> {
                     if pos < rows.len() && rows[pos] == r {
                         vals[pos] += v;
                     } else if v != 0.0 {
-                        if std::env::var_os("HF_GRAM_DEBUG").is_some() {
-                            eprintln!("HF_GRAM outside pattern: row {r} value {v:e}");
-                        }
                         ok = false;
                     }
                 }
@@ -129,20 +128,11 @@ impl Target<'_> {
         let mut out = Vec::with_capacity(cols.len());
         match self {
             Target::Dense(m) => {
-                let mut rest = m.as_mut();
-                let mut offset = 0usize;
-                for &j in cols {
-                    let (_, right) = rest.split_at_col_mut(j - offset);
-                    let (col, tail) = right.split_at_col_mut(1);
-                    out.push(Col::Dense(
-                        col.col_mut(0)
-                            .try_as_col_major_mut()
-                            .expect("Schur matrix columns are contiguous")
-                            .as_slice_mut(),
-                    ));
-                    rest = tail;
-                    offset = j + 1;
-                }
+                out.extend(
+                    par::columns(m.as_mut(), cols.iter().copied())
+                        .into_iter()
+                        .map(Col::Dense),
+                );
             }
             Target::Sparse {
                 col_ptr,
@@ -168,30 +158,24 @@ impl Target<'_> {
         let mut out = Vec::with_capacity(bounds.len().saturating_sub(1));
         match self {
             Target::Dense(m) => {
-                let mut rest = m.as_mut();
-                for c in bounds.windows(2) {
-                    let (left, right) = rest.split_at_col_mut(c[1] - c[0]);
-                    out.push(Chunk::Dense(c[0], left));
-                    rest = right;
-                }
+                out.extend(
+                    par::column_ranges(m.as_mut(), bounds)
+                        .into_iter()
+                        .map(|(c0, cols)| Chunk::Dense(c0, cols)),
+                );
             }
             Target::Sparse {
                 col_ptr,
                 row_idx,
                 values,
             } => {
-                let mut rest: &mut [f64] = &mut values[..];
-                for c in bounds.windows(2) {
-                    let (left, right) =
-                        std::mem::take(&mut rest).split_at_mut(col_ptr[c[1]] - col_ptr[c[0]]);
-                    out.push(Chunk::Sparse {
-                        c0: c[0],
-                        col_ptr,
-                        row_idx,
-                        vals: left,
-                    });
-                    rest = right;
-                }
+                let vals = par::value_ranges(values, col_ptr, bounds);
+                out.extend(bounds.iter().zip(vals).map(|(&c0, vals)| Chunk::Sparse {
+                    c0,
+                    col_ptr,
+                    row_idx,
+                    vals,
+                }));
             }
         }
         out
@@ -208,12 +192,6 @@ const PANEL: usize = 48;
 /// Blocks of at least this side form `X` by GEMM (`form_gemm`).
 const GEMM_FORM_SIDE: usize = 16;
 
-/// `HF_GRAM_FORM=entries` keeps the entry-wise formation for every side.
-fn form_gemm_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("HF_GRAM_FORM").as_deref() != Ok("entries"))
-}
-
 /// Formation runs on several threads above this many multiply-adds.
 const FORM_PARALLEL_WORK: usize = 1 << 20;
 
@@ -229,14 +207,6 @@ pub(super) struct GramBlock {
     /// Estimated one-core time (ns) of this kernel and of the per-row kernels.
     pub(super) cost_gram: f64,
     cost_rows: f64,
-}
-
-/// Gram panel time relative to the per-row kernels on `workers` threads.
-/// Kept at 1: a thread-dependent choice (Gram scaled by 0.6 at 16 threads,
-/// fitted on pw_P3_n) was 5% faster there but made the result depend on the
-/// thread count and ended pw_P3_n with a 100x larger relative gap (7e-9).
-fn gram_scale(_workers: usize) -> f64 {
-    1.0
 }
 
 /// Which kernel assembles a block on dense storage.
@@ -284,22 +254,26 @@ impl GramBlock {
         }
     }
 
-    /// Whether this kernel should assemble the block on `workers` threads.
-    pub(super) fn wanted(&self, workers: usize) -> bool {
+    /// Whether this kernel should assemble the block. The choice does not
+    /// depend on the thread count: a thread-dependent one (Gram scaled by
+    /// 0.6 at 16 threads, fitted on pw_P3_n) was 5% faster there but made the
+    /// result depend on the thread count and ended pw_P3_n with a 100x larger
+    /// relative gap (7e-9). `workers` is kept for the callers.
+    pub(super) fn wanted(&self, _workers: usize) -> bool {
         match forced_choice() {
             Some(choice) => choice == DenseChoice::Gram,
-            None => self.cost_gram * gram_scale(workers) < self.cost_rows,
+            None => self.cost_gram < self.cost_rows,
         }
     }
 
-    /// Whether the Gram kernel can win at some thread count (`HF_ASM_KERNEL`
+    /// Whether the Gram kernel would be chosen for `block` (`HF_ASM_KERNEL`
     /// forces it either way).
     pub(super) fn candidate(block: &Block) -> bool {
         match forced_choice() {
             Some(choice) => choice == DenseChoice::Gram,
             None => {
                 let (gram, rows) = Self::costs(block);
-                gram * gram_scale(usize::MAX) < rows
+                gram < rows
             }
         }
     }
@@ -324,7 +298,7 @@ impl GramBlock {
             nnz * t
         };
         let gram = 0.03 * r * r * t + pairs + form + 2000.0 * (r / PANEL as f64).ceil();
-        let rows = if block.dense_kernel == super::RowKernel::Gemm {
+        let rows = if block.dense_kernel == RowKernel::Gemm {
             let general = block.rows.len() as f64;
             general * 0.03 * side * side * touched + pairs * mean
         } else {
@@ -361,7 +335,7 @@ impl GramBlock {
 
     /// Rows `q0..q0 + x.len() / t` of `X` into `x` (row-major, `t` columns).
     fn form(&self, l: &[f64], q0: usize, x: &mut [f64]) {
-        if self.side >= GEMM_FORM_SIDE && form_gemm_on() {
+        if self.side >= GEMM_FORM_SIDE {
             self.form_gemm(l, q0, x);
             return;
         }
@@ -500,7 +474,6 @@ impl GramBlock {
         if r == 0 {
             return Ok(true);
         }
-        let __t = std::time::Instant::now();
         let mut x = vec![0.0; r * t];
         let form_work = self.ent.len() * t;
         let form_workers = if form_work >= FORM_PARALLEL_WORK {
@@ -512,16 +485,11 @@ impl GramBlock {
             self.form(&l, 0, &mut x);
         } else {
             let per = r.div_ceil(form_workers);
-            std::thread::scope(|scope| {
-                for (k, chunk) in x.chunks_mut(per * t).enumerate() {
-                    let l = &l;
-                    scope.spawn(move || self.form(l, k * per, chunk));
-                }
+            let chunks: Vec<_> = x.chunks_mut(per * t).enumerate().collect();
+            par::for_each(form_workers, chunks, |(k, chunk)| {
+                self.form(&l, k * per, chunk)
             });
         }
-
-        let __form = __t.elapsed().as_secs_f64();
-        let __pb = PrintGram(self.side, r, __form, std::time::Instant::now());
         add_lower_panels(&self.rows, &x, t, out, workers)?;
         Ok(true)
     }
@@ -573,7 +541,7 @@ pub(super) fn assemble_blocks_lower(
                 forms.push((b, k * per, chunk));
             }
         }
-        run_pool(workers, forms, |(b, q0, chunk)| {
+        par::for_each(workers, forms, |(b, q0, chunk)| {
             blocks[b].0.form(&factors[b], q0, chunk)
         });
     }
@@ -597,7 +565,7 @@ pub(super) fn assemble_blocks_lower(
             blocks[b].0.rows.len() - j0
         };
         order.sort_by(|&a, &b| size(b).cmp(&size(a)).then(a.cmp(&b)));
-        run_pool(workers, order, |i| {
+        par::for_each(workers, order, |i| {
             let (b, j0, width) = tasks[i];
             let g = blocks[b].0;
             let t = g.side * (g.side + 1) / 2;
@@ -651,7 +619,7 @@ pub(super) fn assemble_blocks_lower(
     starts.push(targets.len());
     let missing = std::sync::atomic::AtomicBool::new(false);
     let chunks: Vec<_> = out.chunks(&bounds).into_iter().enumerate().collect();
-    run_pool(workers, chunks, |(c, mut chunk)| {
+    par::for_each(workers, chunks, |(c, mut chunk)| {
         for &(col, b, i, jj) in &targets[starts[c]..starts[c + 1]] {
             let rows = &blocks[b].0.rows;
             let (_, j0, width) = tasks[i];
@@ -667,31 +635,6 @@ pub(super) fn assemble_blocks_lower(
         return Err(outside_pattern());
     }
     Ok(true)
-}
-
-/// Runs `f` on every item on `workers` threads, items handed out in order.
-fn run_pool<T: Send>(workers: usize, items: Vec<T>, f: impl Fn(T) + Sync) {
-    if workers <= 1 || items.len() <= 1 {
-        items.into_iter().for_each(f);
-        return;
-    }
-    let slots: Vec<std::sync::Mutex<Option<T>>> = items
-        .into_iter()
-        .map(|t| std::sync::Mutex::new(Some(t)))
-        .collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(slots.len()) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(slot) = slots.get(i) else { break };
-                    let item = slot.lock().unwrap().take().unwrap();
-                    f(item);
-                }
-            });
-        }
-    });
 }
 
 /// Adds the lower triangle of `X X'` into `out` at the Schur indices `rows`
@@ -737,34 +680,10 @@ pub(super) fn add_lower_panels(
             }
         }
     };
-    let nworkers = workers.min(panels.len());
-    if nworkers <= 1 {
-        let mut buf = Vec::new();
-        for (j0, cols) in panels {
-            run(j0, cols, &mut buf);
-        }
-    } else {
-        // Panels come in decreasing size; hand them out in that order.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        type Slot<'a, 'b> = std::sync::Mutex<Option<(usize, &'a mut [Col<'b>])>>;
-        let panels: Vec<Slot<'_, '_>> = panels
-            .into_iter()
-            .map(|p| std::sync::Mutex::new(Some(p)))
-            .collect();
-        std::thread::scope(|scope| {
-            for _ in 0..nworkers {
-                scope.spawn(|| {
-                    let mut buf = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(panel) = panels.get(i) else { break };
-                        let (j0, cols) = panel.lock().unwrap().take().unwrap();
-                        run(j0, cols, &mut buf);
-                    }
-                });
-            }
-        });
-    }
+    // Panels come in decreasing size; they are handed out in that order.
+    par::run_pool(workers, panels, Vec::new, |buf, (j0, cols)| {
+        run(j0, cols, buf)
+    });
     if missing.into_inner() {
         return Err(outside_pattern());
     }
@@ -909,10 +828,6 @@ pub(super) struct SmallGram {
 const SMALL_CHUNKS: usize = 48;
 
 impl SmallGram {
-    pub(super) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-
     /// Estimated one-core time (ns) of `assemble_lower`.
     pub(super) fn cost_ns(&self) -> f64 {
         self.blocks.iter().map(|b| b.cost_gram).sum()
@@ -982,7 +897,6 @@ impl SmallGram {
                 None => return Ok(false),
             }
         }
-        let t_form = std::time::Instant::now();
         let mut x = vec![0.0; *self.xptr.last().unwrap()];
         // Formation, over contiguous block ranges of about equal size.
         {
@@ -993,93 +907,65 @@ impl SmallGram {
                 parts.push((k, head));
                 rest = tail;
             }
-            let form = |chunk: &mut [(usize, &mut [f64])]| {
+            let nform = workers.min(parts.len() / 8).max(1);
+            let per = parts.len().div_ceil(nform).max(1);
+            let ranges: Vec<_> = parts.chunks_mut(per).collect();
+            par::for_each(nform, ranges, |chunk| {
                 for (k, xk) in chunk.iter_mut() {
                     self.blocks[*k].form(&factors[*k], 0, xk);
                 }
-            };
-            let nform = workers.min(parts.len() / 8).max(1);
-            if nform <= 1 {
-                form(&mut parts);
-            } else {
-                let per = parts.len().div_ceil(nform);
-                std::thread::scope(|scope| {
-                    for chunk in parts.chunks_mut(per) {
-                        scope.spawn(move || form(chunk));
-                    }
-                });
-            }
+            });
         }
-        let form_s = t_form.elapsed().as_secs_f64();
-        let t_chunks = std::time::Instant::now();
-        let chunk_max = std::sync::Mutex::new((0.0f64, 0usize));
         let x = &x;
         let missing = std::sync::atomic::AtomicBool::new(false);
         let m = *self.bounds.last().unwrap();
-        let run_inner =
-            |c: usize, mut cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
-                let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
-                let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
-                // On sparse storage, add into a dense scratch of the chunk's
-                // columns (rows c0..m) and gather once, when the scratch is not
-                // much larger than the updates: a search per update into a long
-                // sparse column costs far more than the update.
-                let rows = m - c0;
-                let updates: usize = panels
-                    .iter()
-                    .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
-                    .sum();
-                if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
-                    scratch.clear();
-                    scratch.resize((c1 - c0) * rows, 0.0);
-                    let mut dense = Chunk::Dense(
-                        c0,
-                        MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
-                    );
-                    self.add_panels(panels, x, &mut dense, buf, c0);
-                    for j in c0..c1 {
-                        let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
-                        let Col::Sparse(prow, pval) = cols.col(j) else {
-                            unreachable!()
-                        };
-                        let mut pos = 0usize;
-                        for (i, &v) in col.iter().enumerate().skip(j - c0) {
-                            let r = i + c0;
-                            while pos < prow.len() && prow[pos] < r {
-                                pos += 1;
-                            }
-                            if pos < prow.len() && prow[pos] == r {
-                                pval[pos] += v;
-                            } else if v != 0.0 {
-                                missing.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
+        let run = |(buf, scratch): &mut (Vec<f64>, Vec<f64>), (c, mut cols): (usize, Chunk<'_>)| {
+            let panels = &self.panels[self.pptr[c]..self.pptr[c + 1]];
+            let (c0, c1) = (self.bounds[c], self.bounds[c + 1]);
+            // On sparse storage, add into a dense scratch of the chunk's
+            // columns (rows c0..m) and gather once, when the scratch is not
+            // much larger than the updates: a search per update into a long
+            // sparse column costs far more than the update.
+            let rows = m - c0;
+            let updates: usize = panels
+                .iter()
+                .map(|&(k, p0, p1)| (self.blocks[k].rows.len() - p0) * (p1 - p0))
+                .sum();
+            if matches!(cols, Chunk::Sparse { .. }) && (c1 - c0) * rows <= 4 * updates {
+                scratch.clear();
+                scratch.resize((c1 - c0) * rows, 0.0);
+                let mut dense = Chunk::Dense(
+                    c0,
+                    MatMut::from_column_major_slice_mut(&mut scratch[..], rows, c1 - c0),
+                );
+                self.add_panels(panels, x, &mut dense, buf, c0);
+                for j in c0..c1 {
+                    let col = &scratch[(j - c0) * rows..(j - c0 + 1) * rows];
+                    let Col::Sparse(prow, pval) = cols.col(j) else {
+                        unreachable!()
+                    };
+                    let mut pos = 0usize;
+                    for (i, &v) in col.iter().enumerate().skip(j - c0) {
+                        let r = i + c0;
+                        while pos < prow.len() && prow[pos] < r {
+                            pos += 1;
+                        }
+                        if pos < prow.len() && prow[pos] == r {
+                            pval[pos] += v;
+                        } else if v != 0.0 {
+                            missing.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    return;
                 }
-                if !self.add_panels(panels, x, &mut cols, buf, 0) {
-                    missing.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            };
-        let run = |c: usize, cols: Chunk<'_>, buf: &mut Vec<f64>, scratch: &mut Vec<f64>| {
-            let t = std::time::Instant::now();
-            run_inner(c, cols, buf, scratch);
-            let e = t.elapsed().as_secs_f64();
-            let mut g = chunk_max.lock().unwrap();
-            if e > g.0 {
-                *g = (e, c);
+                return;
+            }
+            if !self.add_panels(panels, x, &mut cols, buf, 0) {
+                missing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
-        let nchunk = self.bounds.len() - 1;
-        let chunks: Vec<(usize, Chunk<'_>)> =
+        let mut chunks: Vec<(usize, Chunk<'_>)> =
             out.chunks(&self.bounds).into_iter().enumerate().collect();
-        let nworkers = workers.min(nchunk);
-        if nworkers <= 1 {
-            let (mut buf, mut scratch) = (Vec::new(), Vec::new());
-            for (c, cols) in chunks {
-                run(c, cols, &mut buf, &mut scratch);
-            }
-        } else {
+        if workers > 1 {
             // Largest first: on sparse storage a chunk's dense scratch (its
             // columns times the rows below) can cost more than its updates.
             // The order does not change any chunk's arithmetic.
@@ -1097,36 +983,9 @@ impl SmallGram {
                     updates
                 }
             };
-            let mut chunks = chunks;
             chunks.sort_by_cached_key(|(c, _)| (std::cmp::Reverse(cost(*c)), *c));
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let chunks: Vec<_> = chunks
-                .into_iter()
-                .map(|c| std::sync::Mutex::new(Some(c)))
-                .collect();
-            std::thread::scope(|scope| {
-                for _ in 0..nworkers {
-                    scope.spawn(|| {
-                        let (mut buf, mut scratch) = (Vec::new(), Vec::new());
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(chunk) = chunks.get(i) else { break };
-                            let (c, cols) = chunk.lock().unwrap().take().unwrap();
-                            run(c, cols, &mut buf, &mut scratch);
-                        }
-                    });
-                }
-            });
         }
-        if crate::prof::on() {
-            let (cmax, c) = *chunk_max.lock().unwrap();
-            eprintln!(
-                "HF_SMALLGRAM form {form_s:.4} chunks {:.4} slowest chunk {cmax:.4} (#{c} of {nchunk}, cols {}..{})",
-                t_chunks.elapsed().as_secs_f64(),
-                self.bounds[c],
-                self.bounds[c + 1]
-            );
-        }
+        par::run_pool(workers, chunks, Default::default, run);
         if missing.into_inner() {
             return Err(outside_pattern());
         }
@@ -1166,23 +1025,6 @@ impl SmallGram {
             }
         }
         ok
-    }
-}
-
-/// Local-only profiling (`HF_PROF_BLOCKS=1`): formation and panel time of a Gram block.
-struct PrintGram(usize, usize, f64, std::time::Instant);
-impl Drop for PrintGram {
-    fn drop(&mut self) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var_os("HF_PROF_BLOCKS").is_some()) {
-            eprintln!(
-                "HF_GRAM side={} rows={} form={:.4} panels={:.4}",
-                self.0,
-                self.1,
-                self.2,
-                self.3.elapsed().as_secs_f64()
-            );
-        }
     }
 }
 
@@ -1316,7 +1158,6 @@ mod tests {
         }
         let col_rows = kernel.row_cooccurrence_excluding(&exclude, None).unwrap();
         let plan = kernel.sparse_plan(&exclude).unwrap();
-        assert!(plan.gram);
         let mut first: Option<Vec<f64>> = None;
         for threads in [1usize, 2, 5, 16] {
             let mut solver = crate::schur_factor::SparseSchurSolver::try_new(
@@ -1385,7 +1226,7 @@ mod tests {
             })
             .collect();
         assert!((0..blocks.len()).filter(|&b| kernel.gram_takes(b)).count() >= 3);
-        assert!(!kernel.small.gram.is_empty());
+        assert!(!kernel.small.is_empty());
         check_sparse_matches_dense(&kernel, &scaling(&blocks, true), &[]);
     }
 
@@ -1596,7 +1437,7 @@ mod tests {
             })
             .collect();
         // Several panels per block, and both singleton and general rows.
-        assert!(!kernel.small.gram.is_empty());
+        assert!(!kernel.small.is_empty());
         for b in kernel.gram.iter().flatten().filter(|b| b.side > 8) {
             assert!(b.rows.len() > 2 * super::PANEL, "rows {}", b.rows.len());
         }
